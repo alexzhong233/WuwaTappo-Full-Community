@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import test from 'node:test';
 
-const injectCore = await readFile(new URL('../../shared/backend/src/injector.rs', import.meta.url), 'utf8');
+const injectorDir = new URL('../../shared/backend/src/injector/', import.meta.url);
+const rsFiles = (await readdir(injectorDir)).filter(name => name.endsWith('.rs')).sort();
+const injectCore = (await Promise.all(rsFiles.map(name => readFile(new URL(name, injectorDir), 'utf8')))).join('\n');
 const guardLine = injectCore.match(/if \(t && typeof t\.url === "string" && t\.url\.indexOf\("api\/common\/activity-config"\) !== -1\) t\.loading = !1;/)?.[0];
-assert.ok(guardLine, 'shared/backend/src/injector.rs 必须包含共用的 activity-config 遮罩抑制规则');
+assert.ok(guardLine, 'shared/backend/src/injector/ 必须包含共用的 activity-config 遮罩抑制规则');
 
 function showsOverlay(config) {
   const calls = [];

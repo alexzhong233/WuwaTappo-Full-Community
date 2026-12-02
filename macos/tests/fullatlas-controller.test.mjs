@@ -1369,6 +1369,16 @@ test('Mod preview resolves filename stems, disambiguates active Mod, avoids badg
   assert.equal(applied.character.id, 101);
   assert.equal(applied.accessory.id, 301);
 
+  // updateLocalPreset updates negative local presets in place and refuses official IDs.
+  const createdLocal = instance.createLocalPreset(null, 5);
+  assert.ok(createdLocal.preset_id < 0);
+  instance.select({ asset_id: 101, asset_type: 'character_skin' }, null, 5);
+  const updatedLocal = instance.updateLocalPreset(createdLocal.preset_id, null);
+  assert.equal(updatedLocal.preset_id, createdLocal.preset_id);
+  assert.equal(updatedLocal.character_asset_id, 101);
+  assert.equal(instance.presetList().find(p => p.preset_id === createdLocal.preset_id)?.character_asset_id, 101);
+  assert.throws(() => instance.updateLocalPreset(88, null), /官方预设/);
+
   // Disabling mode clears Mod name & path resolvers cleanly.
   await instance.setEnabled(false);
   assert.equal(win.__WUWA_MOD_NAMES__.size, 0);
@@ -1386,4 +1396,108 @@ test('Mod preview resolves filename stems, disambiguates active Mod, avoids badg
   assert.equal(instance.selection.value.character, undefined, 'removed Mod is pruned from selection');
   instance.dispose();
   void bagRows;
+});
+
+test('syncPanelState tracks official 1.0.6 random outfit rotation and respects local overrides', () => {
+  const { instance } = controller({
+    appearance: id => ({
+      101: { asset_id: 101, asset_type: 'character_skin', asset_name: 'Role101', game_role_id: 1 },
+      102: { asset_id: 102, asset_type: 'character_skin', asset_name: 'Role102', game_role_id: 2 },
+      301: { asset_id: 301, asset_type: 'accessory', asset_name: 'Acc301', game_role_id: 0 },
+      302: { asset_id: 302, asset_type: 'accessory', asset_name: 'Acc302', game_role_id: 0 },
+      401: { asset_id: 401, asset_type: 'emote', asset_name: 'Emote401', game_role_id: 0 },
+      402: { asset_id: 402, asset_type: 'emote', asset_name: 'Emote402', game_role_id: 0 },
+    }[Number(id)] || null),
+  });
+  instance.ready.value = true;
+  instance.cacheReady.value = true;
+  instance.enabled.value = true;
+
+  const initialRevision = instance.revision.value;
+  instance.syncPanelState({
+    officialUserInfo: { character: { id: 102 }, accessory: { id: 302 }, emote: [{ id: 402 }], role_id: '2' },
+  });
+  assert.equal(instance.revision.value, initialRevision + 1);
+  const rotatedView = instance.viewUser({ character: { id: 102 }, accessory: { id: 302 }, emote: [{ id: 402 }], role_id: '2' });
+  assert.equal(rotatedView.character.id, 102);
+  assert.equal(rotatedView.accessory.id, 302);
+  assert.deepEqual(rotatedView.emote.map(e => e.id), [402]);
+
+  // With local character override, random official rotation keeps local character while following unpinned slots.
+  instance.select({ asset_id: 101, asset_type: 'character_skin' }, null, 5);
+  instance.syncPanelState({
+    officialUserInfo: { character: { id: 102 }, accessory: { id: 301 }, emote: [{ id: 401 }], role_id: '2' },
+  });
+  const overriddenView = instance.viewUser({ character: { id: 102 }, accessory: { id: 301 }, emote: [{ id: 401 }], role_id: '2' });
+  assert.equal(overriddenView.character.id, 101);
+  assert.equal(overriddenView.accessory.id, 301);
+  assert.deepEqual(overriddenView.emote.map(e => e.id), [401]);
+  instance.dispose();
+});
+
+test('local presets cap 20, flank/corner formations, backup import/export, and toggle/base64 Mod routes work', async () => {
+  const customRequests = [];
+  const { instance, calls } = controller({
+    appearance: id => ({
+      101: { asset_id: 101, asset_type: 'character_skin', asset_name: 'Role1', game_role_id: 1 },
+      301: { asset_id: 301, asset_type: 'accessory', asset_name: 'Acc301', game_role_id: 0 },
+      302: { asset_id: 302, asset_type: 'accessory', asset_name: 'Acc302', game_role_id: 0 },
+    }[Number(id)] || null),
+    offline: {
+      atlas_count: 1,
+      asset_count: 1,
+      atlas: [{ asset_id: 101, asset_type: 'character_skin_atlas', asset_name: 'Role1' }],
+      catalog: { character_skin: { 101: { url: 'a.png' } }, character_skin_atlas: { 101: { url: 'a.png' } }, accessory: { 301: { url: 'acc.png' } }, emote: {} },
+    },
+    winProps: {
+      __WUWA_TEST_LOCAL__: true,
+    },
+    extraOptions: {
+      request: async (route, body) => {
+        customRequests.push({ route, body });
+        if (route === '/mode') return { enabled: true, mode_verified: true, network_policy: 'hybrid', ready: true };
+        if (route === '/offline-data') return { atlas_count: 1, asset_count: 1, atlas: [{ asset_id: 101, asset_type: 'character_skin_atlas', asset_name: 'Role1' }], catalog: { character_skin: { 101: { url: 'a.png' } }, character_skin_atlas: { 101: { url: 'a.png' } }, accessory: { 301: { url: 'acc.png' } }, emote: {} } };
+        return { ok: true, id: body?.id, enabled: body?.enabled };
+      },
+    },
+  });
+  instance.ready.value = true;
+  instance.cacheReady.value = true;
+  instance.enabled.value = true;
+  instance.select({ asset_id: 101, asset_type: 'character_skin' }, null, 5);
+
+  for (let i = 0; i < 20; i++) {
+    const row = instance.createLocalPreset(null);
+    assert.ok(row.preset_id < 0);
+  }
+  assert.equal(instance.presetList().length, 20);
+  assert.throws(() => instance.createLocalPreset(null), /本地预设已满/);
+
+  const flank = instance.arrangeRoomMembers([{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }], 'flank', { width: 1280, height: 720 });
+  assert.equal(flank.length, 4);
+  assert.ok(flank[0].left < 200 && flank[1].left > 900, 'flank alternates left & right edges');
+
+  const corner = instance.arrangeRoomMembers([{ id: 1 }, { id: 2 }], 'corner', { width: 1280, height: 720 });
+  assert.equal(corner.length, 2);
+  assert.ok(corner[0].left > 900 && corner[0].top > 400, 'corner starts bottom-right');
+  assert.ok(corner[1].left < corner[0].left, 'corner steps cleanly without overlap');
+
+  instance.favorite(101, true);
+  instance.setAccessoryTransform({ dx: 25, dy: -40, scale: 1.1, rotate: 5 }, '301');
+  const backup = instance.exportBackup();
+  assert.equal(backup.localPresets.length, 20);
+  assert.equal(backup.accessoryTransforms['301'].dx, 25);
+
+  const imported = instance.importBackup(JSON.stringify({
+    localPresets: [{ preset_id: 99, character_asset_id: 101, character_asset_name: 'R', accessory_asset_id: 301, emotes: [] }],
+    accessoryTransforms: { '302': { dx: 999, dy: -20, scale: 1.5, rotate: 10 } },
+    favorites: { '102': true },
+  }));
+  assert.equal(imported.presets, 1);
+  assert.equal(instance.presetList()[0].preset_id < 0, true, 'positive backup preset_id normalized to negative');
+  assert.equal(instance.listAccessoryTransforms().find(r => r.id === '302')?.dx, 400, 'clamped to 400');
+
+  instance.dispose();
+  void calls;
+  void customRequests;
 });

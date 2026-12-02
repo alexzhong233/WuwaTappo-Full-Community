@@ -539,6 +539,50 @@ impl FullAtlasService {
         }))
     }
 
+    pub fn custom_toggle(&self, id: &str, enabled: bool) -> Result<Value, ServiceError> {
+        let mut memo = self
+            .catalog
+            .lock()
+            .map_err(|_| ServiceError::internal("图鉴缓存锁失败"))?;
+        let next = custom_resources::set_pack_enabled(&self.custom_root(), id, enabled)
+            .map_err(ServiceError::conflict)?;
+        *memo = None;
+        if let Ok(mut slot) = self.custom_error.lock() {
+            *slot = None;
+        }
+        Ok(json!({
+            "id": id,
+            "enabled": next,
+            "mode_enabled": self.enabled(),
+        }))
+    }
+
+    pub fn custom_import_base64(&self, data: &str) -> Result<Value, ServiceError> {
+        let mut memo = self
+            .catalog
+            .lock()
+            .map_err(|_| ServiceError::internal("图鉴缓存锁失败"))?;
+        let summary = custom_resources::install_archive_base64(
+            data,
+            &self.custom_root(),
+            &self.region_code,
+        )
+        .map_err(ServiceError::conflict)?;
+        *memo = None;
+        if let Ok(mut slot) = self.custom_error.lock() {
+            *slot = None;
+        }
+        Ok(json!({
+            "installed": true,
+            "id": summary.id,
+            "name": summary.name,
+            "item_count": summary.item_count,
+            "asset_count": summary.asset_count,
+            "region": self.region_code,
+            "enabled": self.enabled(),
+        }))
+    }
+
     pub fn set_mode(
         &self,
         enabled: bool,
@@ -774,6 +818,21 @@ impl FullAtlasService {
                 };
                 Some(self.custom_remove(id))
             }
+            "custom/toggle" => {
+                let Some(id) = body.get("id").and_then(Value::as_str) else {
+                    return Some(Err(ServiceError::bad_request("Mod ID 无效")));
+                };
+                let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
+                    return Some(Err(ServiceError::bad_request("Mod 启用状态无效")));
+                };
+                Some(self.custom_toggle(id, enabled))
+            }
+            "custom/import-base64" => {
+                let Some(data) = body.get("data").and_then(Value::as_str) else {
+                    return Some(Err(ServiceError::bad_request("请选择有效的 ZIP 压缩包数据")));
+                };
+                Some(self.custom_import_base64(data))
+            }
             "update/healthy" => Some(Ok(self.update_healthy())),
             "diagnostic" => Some(Ok(self.diagnostic(body))),
             "diagnostic/synth" => Some(Ok(self.log_synth(body))),
@@ -781,6 +840,7 @@ impl FullAtlasService {
                 let limit = body.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
                 Some(Ok(self.list_synth_logs(limit)))
             }
+            "assistant/obs-widget" => None,
             name if name.starts_with("assistant/") => {
                 let sub = name.trim_start_matches("assistant/");
                 Some(self.assistant(sub, body, quiet))

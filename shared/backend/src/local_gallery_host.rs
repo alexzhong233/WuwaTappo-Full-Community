@@ -13,7 +13,7 @@ use std::{
 };
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 use wuwatappo_assistant_core::{
-    custom_resources, resource_cache,
+    custom_resources, obs_widget, resource_cache,
     service::{
         FullAtlasService, PersistenceMode, ServiceConfig, COMMUNITY_RELEASES_URL,
     },
@@ -26,6 +26,7 @@ mod windows_startup;
 
 const MAX_BODY: usize = 64 * 1024;
 const MAX_CUSTOM_BODY: usize = 16 * 1024;
+const MAX_CUSTOM_UPLOAD_BODY: usize = 48 * 1024 * 1024;
 const ALLOWED_ORIGINS: [&str; 3] = [
     "http://tauri.localhost",
     "https://tauri.localhost",
@@ -184,6 +185,23 @@ fn token_ok(app: &App, request: &tiny_http::Request) -> bool {
         .is_some_and(|header| header.value.as_str() == app.token)
 }
 
+fn query_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
+    let (_, query) = url.split_once('?')?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v.split('#').next().unwrap_or(v));
+            }
+        }
+    }
+    None
+}
+
+fn obs_token_ok(app: &App, request: &tiny_http::Request) -> bool {
+    token_ok(app, request)
+        || query_param(request.url(), "token").is_some_and(|tok| tok == app.token)
+}
+
 fn path_of(request: &tiny_http::Request) -> String {
     let raw = request.url().split('?').next().unwrap_or("/");
     let bytes = raw.as_bytes();
@@ -329,6 +347,34 @@ fn handle_get(app: &Arc<App>, request: tiny_http::Request, path: &str) {
                 json!({"base":format!("http://127.0.0.1:{port}/")}),
             );
         }
+        "/obs-widget" => {
+            if !obs_token_ok(app, &request) {
+                return response(request, 403, json!({"error":"Invalid local control token"}));
+            }
+            let theme = obs_widget::normalize_theme(query_param(request.url(), "theme"));
+            let data_url = format!("/obs-widget/data?token={}", app.token);
+            let html = obs_widget::render_widget_html(&data_url, theme);
+            response_with_cache(
+                request,
+                200,
+                html.into_bytes(),
+                "text/html; charset=utf-8",
+                false,
+            );
+        }
+        "/obs-widget/data" => {
+            if !obs_token_ok(app, &request) {
+                return response(request, 403, json!({"error":"Invalid local control token"}));
+            }
+            match app.service.assistant("state", &json!({}), true) {
+                Ok(snap) => response(request, 200, obs_widget::widget_data(&snap)),
+                Err(error) => response(
+                    request,
+                    error.status_code(),
+                    json!({"error": error.message}),
+                ),
+            }
+        }
         _ if path.starts_with("/custom-assets/") => {
             let relative = &path["/custom-assets/".len()..];
             let mut parts = relative.splitn(2, '/');
@@ -387,7 +433,9 @@ fn handle_post(app: &Arc<App>, mut request: tiny_http::Request, path: &str) {
     if !token_ok(app, &request) {
         return response(request, 403, json!({"error":"Invalid local control token"}));
     }
-    let max_body = if path.starts_with("/custom/") {
+    let max_body = if path == "/custom/import-base64" {
+        MAX_CUSTOM_UPLOAD_BODY
+    } else if path.starts_with("/custom/") {
         MAX_CUSTOM_BODY
     } else {
         MAX_BODY
@@ -525,6 +573,21 @@ fn handle_post(app: &Arc<App>, mut request: tiny_http::Request, path: &str) {
             let _ = fs::create_dir_all(app.service.root().join("logs"));
             response(request, 200, open_url(&app.service.root().to_string_lossy()))
         }
+        "/assistant/obs-widget" => {
+            let theme = obs_widget::normalize_theme(body.get("theme").and_then(Value::as_str));
+            let port = config_value(&app.config, "port").as_u64().unwrap_or(0);
+            response(
+                request,
+                200,
+                json!({
+                    "url": format!("http://127.0.0.1:{port}/obs-widget?token={}&theme={theme}", app.token),
+                    "data_url": format!("http://127.0.0.1:{port}/obs-widget/data?token={}", app.token),
+                    "theme": theme,
+                    "width": 420,
+                    "height": 140,
+                }),
+            )
+        }
         _ => response(request, 404, json!({"error":"Not found"})),
     }
 }
@@ -534,7 +597,7 @@ fn handle(app: &Arc<App>, request: tiny_http::Request) {
     if request.method() == &Method::Options {
         return response(request, 200, json!({}));
     }
-    if !origin_ok(&request) {
+    if !matches!(path.as_str(), "/obs-widget" | "/obs-widget/data") && !origin_ok(&request) {
         return response(request, 403, json!({"error":"App origin required"}));
     }
     if request.method() == &Method::Get {

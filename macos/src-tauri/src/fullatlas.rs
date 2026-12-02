@@ -43,6 +43,10 @@ impl FullAtlasState {
         self.service.ensure_initial_sync();
     }
 
+    pub fn service(&self) -> Arc<FullAtlasService> {
+        Arc::clone(&self.service)
+    }
+
     #[cfg(test)]
     pub fn enabled(&self) -> bool {
         self.service.enabled()
@@ -124,6 +128,15 @@ impl FullAtlasState {
             "asset-base" => Ok(json!({
                 "base": asset_base.unwrap_or_default(),
             })),
+            "assistant/obs-widget" => {
+                let theme = wuwatappo_assistant_core::obs_widget::normalize_theme(
+                    body.get("theme").and_then(Value::as_str),
+                );
+                let host = app
+                    .try_state::<crate::mod_assets::ModAssetHost>()
+                    .ok_or("OBS 挂件本地服务尚未就绪")?;
+                Ok(host.obs_widget_info(theme))
+            }
             "mode" => {
                 let enabled = body
                     .get("enabled")
@@ -225,7 +238,12 @@ pub async fn fullatlas_request(
         return Err("全图鉴仅允许本机主窗口与面板访问".into());
     }
     let body = payload.unwrap_or_else(|| json!({}));
-    if !body.is_object() || serde_json::to_vec(&body).map_err(|e| e.to_string())?.len() > 65536 {
+    let max_len = if action == "custom/import-base64" {
+        48 * 1024 * 1024
+    } else {
+        65536
+    };
+    if !body.is_object() || serde_json::to_vec(&body).map_err(|e| e.to_string())?.len() > max_len {
         return Err("全图鉴请求格式无效或过大".into());
     }
     let label = window.label().to_owned();

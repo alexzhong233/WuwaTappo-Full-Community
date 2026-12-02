@@ -6,7 +6,8 @@ function createLocalAtlasController(d) {
   // 所以预设改存本机：最多 5 个，字段与官方 normalizePresetList 的输出对齐，
   // 面板里的「我的预设」不用改渲染就能直接用。
   const PRESET_KEY='wuwatappo-local-presets-v1';
-  const readPresets=()=>{try{const rows=JSON.parse(d.storage.getItem(PRESET_KEY)||'[]');return Array.isArray(rows)?rows.slice(0,5):[];}catch{return [];}};
+  const LOCAL_PRESET_LIMIT=20;
+  const readPresets=()=>{try{const rows=JSON.parse(d.storage.getItem(PRESET_KEY)||'[]');return Array.isArray(rows)?rows.slice(0,LOCAL_PRESET_LIMIT):[];}catch{return [];}};
   const presets=d.ref(readPresets());
   const enabled = d.ref(false), busy = d.ref(false), selection = d.ref({}), favorites = d.ref({});
   // 线上装备的实时快照：由面板每帧回传（syncPanelState），角标、兼容性和装备栏
@@ -521,6 +522,8 @@ function createLocalAtlasController(d) {
   // 位置/隐藏/缩放只落本机 localStorage：房间成员是人家的，布局只影响自己这块屏幕。
   const ROOM_LAYOUT_KEY = 'wuwatappo-room-layout-v1';
   const ROOM_ACTION_KEY = 'wuwatappo-room-action-v1';
+  const ROOM_ARRANGE_MODES = ['horizontal', 'vertical', 'flank', 'corner'];
+  const normRoomMode = mode => ROOM_ARRANGE_MODES.includes(mode) ? mode : 'horizontal';
   const ROOM_LAYOUT_CSS = '.room-cat-shell{opacity:var(--wuwa-room-opacity,1)}'
     + '.room-cat-pet{transform:scale(var(--wuwa-room-scale,1));transform-origin:center bottom}'
     + '.cat-friend__nickname{transform:scale(var(--wuwa-room-name-scale,1));transform-origin:center top}';
@@ -535,7 +538,7 @@ function createLocalAtlasController(d) {
         scale: clampNum(row.scale, 0.3, 2, 1),
         opacity: clampNum(row.opacity, 0.15, 1, 1),
         nameScale: clampNum(row.nameScale, 0.5, 2, 1),
-        arrangeMode: row.arrangeMode === 'vertical' ? 'vertical' : 'horizontal',
+        arrangeMode: normRoomMode(row.arrangeMode),
       };
     } catch {
       return {positions: {}, hidden: {}, scale: 1, opacity: 1, nameScale: 1, arrangeMode: 'horizontal'};
@@ -576,8 +579,8 @@ function createLocalAtlasController(d) {
       opacity: pick('opacity', 0.15, 1, 1),
       nameScale: pick('nameScale', 0.5, 2, 1),
       arrangeMode: Object.hasOwn(patch || {}, 'arrangeMode')
-        ? (patch.arrangeMode === 'vertical' ? 'vertical' : 'horizontal')
-        : (current.arrangeMode === 'vertical' ? 'vertical' : 'horizontal'),
+        ? normRoomMode(patch.arrangeMode)
+        : normRoomMode(current.arrangeMode),
     };
     roomLayout.value = next;
     persistRoomLayout();
@@ -652,16 +655,40 @@ function createLocalAtlasController(d) {
   }
   /**
    * 纯计算：把成员摆进视口的网格里，保证任意两格不重叠（间距恒为 gap）。
-   * horizontal 从左上按行铺开；vertical 贴着右侧边按列铺开。
+   * horizontal 从左上按行铺开；vertical 贴着右侧边按列铺开；
+   * flank 左右护法分列；corner 右下角阶梯叠放。
    */
   function arrangeRoomMembers(members, mode = 'horizontal', viewport = {}) {
     const rows = (Array.isArray(members) ? members : []).filter(item => item && String(item.id ?? '') !== '');
     if (!rows.length) return [];
     const vw = Number(viewport?.width) || 1280, vh = Number(viewport?.height) || 720;
     const cellW = 132, cellH = 152, gap = 16, margin = 24;
-    const vertical = mode === 'vertical';
-    const perLine = Math.max(1, Math.floor(((vertical ? vh : vw) - margin * 2 + gap) / ((vertical ? cellH : cellW) + gap)));
     const maxLeft = Math.max(0, vw - cellW), maxTop = Math.max(0, vh - cellH);
+    const kind = normRoomMode(mode);
+    if (kind === 'flank') {
+      const perCol = Math.max(1, Math.floor((vh - margin * 2 + gap) / (cellH + gap)));
+      return rows.map((item, index) => {
+        const rightSide = index % 2 === 1;
+        const sideIndex = Math.floor(index / 2);
+        const col = Math.floor(sideIndex / perCol), slot = sideIndex % perCol;
+        const left = rightSide
+          ? Math.min(maxLeft, Math.max(0, vw - margin - cellW - col * (cellW + gap)))
+          : Math.min(maxLeft, Math.max(0, margin + col * (cellW + gap)));
+        const top = Math.min(maxTop, Math.max(0, margin + slot * (cellH + gap)));
+        return {id: item.id, left, top};
+      });
+    }
+    if (kind === 'corner') {
+      const cols = Math.max(1, Math.floor((vw - margin * 2 + gap) / (cellW + gap)));
+      return rows.map((item, index) => {
+        const col = index % cols, row = Math.floor(index / cols);
+        const left = Math.min(maxLeft, Math.max(0, vw - margin - cellW - col * (cellW + gap)));
+        const top = Math.min(maxTop, Math.max(0, vh - margin - cellH - row * (cellH + gap)));
+        return {id: item.id, left, top};
+      });
+    }
+    const vertical = kind === 'vertical';
+    const perLine = Math.max(1, Math.floor(((vertical ? vh : vw) - margin * 2 + gap) / ((vertical ? cellH : cellW) + gap)));
     return rows.map((item, index) => {
       const line = Math.floor(index / perLine), slot = index % perLine;
       const left = vertical
@@ -1313,20 +1340,40 @@ function createLocalAtlasController(d) {
     revision.value++;
   }
   function presetList() { revision.value; return JSON.parse(JSON.stringify(presets.value)); }
-  function createLocalPreset(official, limit = 5) {
-    if (!enabled.value) throw new Error('本地外观尚未就绪');
-    const rows = readPresets();
-    if (rows.length >= Math.min(5, limit)) throw new Error('本地预设已满，请先删除一个');
+  function buildLocalPresetPayload(official) {
     const user = viewUser(official), c = presetAsset(user.character?.id, 'character_skin');
     const a = user.accessory ? presetAsset(user.accessory.id, 'accessory') : null;
     const emotes = (user.emote || []).map(e => presetAsset(e.id, 'emote'));
+    return {
+      character_asset_id: c.id,
+      character_asset_name: user.character.name || c.name,
+      accessory_asset_id: a?.id || 0,
+      accessory_asset_name: user.accessory?.name || a?.name || '',
+      emotes: emotes.map((e, i) => ({asset_id: e.id, asset_name: user.emote[i].name || e.name})),
+      wuwa_source: 'local',
+    };
+  }
+  function createLocalPreset(official, limit = LOCAL_PRESET_LIMIT) {
+    if (!enabled.value) throw new Error('本地外观尚未就绪');
+    const rows = readPresets();
+    const cap = Math.max(1, Math.min(LOCAL_PRESET_LIMIT, Number(limit) || LOCAL_PRESET_LIMIT));
+    if (rows.length >= cap) throw new Error('本地预设已满，请先删除一个');
     const id = Math.min(-Date.now(), ...rows.map(p => p.preset_id - 1));
-    const row = {preset_id: id, character_asset_id: c.id, character_asset_name: user.character.name || c.name,
-      accessory_asset_id: a?.id || 0, accessory_asset_name: user.accessory?.name || a?.name || '',
-      emotes: emotes.map((e, i) => ({asset_id: e.id, asset_name: user.emote[i].name || e.name}))};
-    row.wuwa_source = 'local';
+    const row = {preset_id: id, ...buildLocalPresetPayload(official)};
     savePresets([...rows, row]);
     return row;
+  }
+  function updateLocalPreset(id, official) {
+    if (!enabled.value) throw new Error('本地外观尚未就绪');
+    const targetId = Number(id);
+    if (targetId > 0) throw new Error('账号预设只能在官方预设列表中更新');
+    const rows = readPresets();
+    const index = rows.findIndex(p => Number(p.preset_id) === targetId);
+    if (index === -1) throw new Error('本地预设不存在');
+    const updated = {preset_id: targetId, ...buildLocalPresetPayload(official)};
+    const nextRows = rows.map((p, i) => (i === index ? updated : p));
+    savePresets(nextRows);
+    return updated;
   }
   function deleteLocalPreset(id) {
     if (!enabled.value) throw new Error('本地外观尚未就绪');
@@ -1543,10 +1590,105 @@ function createLocalAtlasController(d) {
     await refreshCustomResources();
     return result;
   }
+  async function importCustomResourceBytes(data, filename = '') {
+    const result = await localRequest('/custom/import-base64', {data: String(data || ''), filename: String(filename || '')});
+    await refreshCustomResources();
+    return result;
+  }
+  async function toggleCustomResource(id, nextEnabled) {
+    const result = await localRequest('/custom/toggle', {id, enabled: Boolean(nextEnabled)});
+    await refreshCustomResources();
+    return result;
+  }
   async function removeCustomResource(id) {
     const result = await localRequest('/custom/remove', {id});
     await refreshCustomResources();
     return result;
+  }
+  function exportBackup() {
+    return {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      localPresets: presetList(),
+      accessoryTransforms: {...(transforms.value || {})},
+      favorites: {...(favorites.value || {})},
+    };
+  }
+  function importBackup(raw) {
+    let data = raw;
+    if (typeof raw === 'string') {
+      try { data = JSON.parse(raw); } catch { throw new Error('备份 JSON 格式无效'); }
+    }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('备份内容必须是对象');
+    let nextId = -Date.now();
+    const seenIds = new Set();
+    const incomingPresets = Array.isArray(data.localPresets) ? data.localPresets : [];
+    const normalizedPresets = [];
+    for (const item of incomingPresets) {
+      if (!item || typeof item !== 'object') continue;
+      const charId = Number(item.character_asset_id) || 0;
+      if (!charId) continue;
+      let pid = Number(item.preset_id);
+      if (!Number.isSafeInteger(pid) || pid >= 0 || seenIds.has(pid)) {
+        while (seenIds.has(nextId)) nextId -= 1;
+        pid = nextId--;
+      }
+      seenIds.add(pid);
+      normalizedPresets.push({
+        preset_id: pid,
+        character_asset_id: charId,
+        character_asset_name: String(item.character_asset_name || ''),
+        accessory_asset_id: Number(item.accessory_asset_id) || 0,
+        accessory_asset_name: String(item.accessory_asset_name || ''),
+        emotes: Array.isArray(item.emotes)
+          ? item.emotes.slice(0, 5).map(e => ({asset_id: Number(e?.asset_id) || 0, asset_name: String(e?.asset_name || '')}))
+          : [],
+        wuwa_source: 'local',
+      });
+      if (normalizedPresets.length >= LOCAL_PRESET_LIMIT) break;
+    }
+    if (Array.isArray(data.localPresets)) savePresets(normalizedPresets);
+
+    const safeKey = key => {
+      const cleanKey = String(key || '').trim();
+      return !cleanKey || cleanKey === '__proto__' || cleanKey === 'constructor' || cleanKey === 'prototype' ? '' : cleanKey;
+    };
+    const nextTransforms = {...(transforms.value || {})};
+    let transformCount = 0;
+    if (data.accessoryTransforms && typeof data.accessoryTransforms === 'object' && !Array.isArray(data.accessoryTransforms)) {
+      for (const [key, row] of Object.entries(data.accessoryTransforms)) {
+        const cleanKey = safeKey(key);
+        if (!cleanKey || !row || typeof row !== 'object') continue;
+        const saved = {
+          dx: Math.round(clampNum(row.dx, -400, 400, 0)),
+          dy: Math.round(clampNum(row.dy, -400, 400, 0)),
+          scale: Math.round(clampNum(row.scale, 0.3, 3, 1) * 100) / 100,
+          rotate: Math.round(clampNum(row.rotate, -180, 180, 0)),
+        };
+        if (saved.dx || saved.dy || saved.scale !== 1 || saved.rotate) {
+          nextTransforms[cleanKey] = saved;
+          transformCount++;
+        }
+      }
+      transforms.value = nextTransforms;
+      d.storage.setItem(XFORM_KEY, JSON.stringify(nextTransforms));
+    }
+
+    let favCount = 0;
+    if (data.favorites && typeof data.favorites === 'object' && !Array.isArray(data.favorites)) {
+      const nextFav = {...(favorites.value || {})};
+      for (const [key, val] of Object.entries(data.favorites)) {
+        const cleanKey = safeKey(key);
+        if (!cleanKey || typeof val !== 'boolean') continue;
+        nextFav[cleanKey] = val;
+        favCount++;
+      }
+      favorites.value = nextFav;
+      save();
+    } else {
+      revision.value++;
+    }
+    return {presets: normalizedPresets.length, transforms: transformCount, favorites: favCount};
   }
   const EQUIP_WING_PX = 472;
   let sessionEquipDockOpen = false;
@@ -2337,8 +2479,9 @@ function createLocalAtlasController(d) {
   }
   function dispose(){disposed=true;if(statusTimer!==null)d.window.clearInterval?.(statusTimer);for(const bar of [...equipmentBars])bar?.destroy?.();equipmentBars.clear();if(wingCollapseTimer!==null){d.window.clearTimeout?.(wingCollapseTimer);wingCollapseTimer=null;}if(appliedWingPx>0)applyPanelWing(0);badgeObserver?.disconnect();badgeObserver=null;choiceNode?.remove();}
   return {enabled, busy, selection, favorites, marks, revision, ready, cacheReady, setEnabled, inventory, viewUser, select, mergeAtlas, mergeBag, canSelect,
-    favorite, reorder, prepare, offlineData, get assetsHost() { return resolveAssetsHost(); }, offlineError, checkInvoke, syncStatus, syncCache, importCustomResources, removeCustomResource, assetUrl, request: localRequest, dispose,
-    presetList, createLocalPreset, deleteLocalPreset, applyLocalPreset, collectionProgress,
+    favorite, reorder, prepare, offlineData, get assetsHost() { return resolveAssetsHost(); }, offlineError, checkInvoke, syncStatus, syncCache, importCustomResources, importCustomResourceBytes, toggleCustomResource, removeCustomResource, assetUrl, request: localRequest, dispose,
+    presetList, createLocalPreset, updateLocalPreset, deleteLocalPreset, applyLocalPreset, collectionProgress,
+    exportBackup, importBackup,
     mergePresets, applyPreset,
     ownedBag, accessoryTransform, setAccessoryTransform, resetAccessoryTransform,
     listAccessoryTransforms, deleteAccessoryTransform, activateLocalIfReady, startOverlay,

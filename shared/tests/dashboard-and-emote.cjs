@@ -25,10 +25,22 @@ function createMockWindow() {
   }
 
   function makeNode(tag) {
+    const evListeners = new Map();
+    const syncClass = fn => {
+      const list = node.className.split(/\s+/).filter(Boolean);
+      const next = fn(new Set(list));
+      node.className = Array.from(next).join(' ');
+    };
     const node = {
       tagName: String(tag).toUpperCase(),
       id: '',
       className: '',
+      classList: {
+        add: c => syncClass(s => { s.add(c); return s; }),
+        remove: c => syncClass(s => { s.delete(c); return s; }),
+        toggle: (c, force) => syncClass(s => { const on = force === undefined ? !s.has(c) : Boolean(force); if (on) s.add(c); else s.delete(c); return s; }),
+        contains: c => node.className.split(/\s+/).includes(c),
+      },
       type: '',
       checked: false,
       disabled: false,
@@ -39,6 +51,9 @@ function createMockWindow() {
       children: [],
       parentNode: null,
       _text: '',
+      addEventListener(type, fn) { evListeners.set(type, [...(evListeners.get(type) || []), fn]); },
+      removeEventListener(type, fn) { evListeners.set(type, (evListeners.get(type) || []).filter(f => f !== fn)); },
+      dispatchEvent(ev) { for (const fn of [...(evListeners.get(ev?.type) || [])]) fn(ev); },
       get textContent() {
         return this.children.length ? this.children.map(c => c.textContent).join('') : this._text;
       },
@@ -78,12 +93,16 @@ function createMockWindow() {
 
   const head = makeNode('head');
   const body = makeNode('body');
+  const docListeners = new Map();
   const doc = {
     head,
     body,
     activeElement: null,
     createElement: makeNode,
     getElementById: id => body.findAll(n => n.id === id)[0] || head.findAll(n => n.id === id)[0] || null,
+    addEventListener(type, fn) { docListeners.set(type, [...(docListeners.get(type) || []), fn]); },
+    removeEventListener(type, fn) { docListeners.set(type, (docListeners.get(type) || []).filter(f => f !== fn)); },
+    dispatchEvent(ev) { for (const fn of [...(docListeners.get(ev?.type) || [])]) fn(ev); },
   };
 
   const intervals = [];
@@ -1316,6 +1335,257 @@ async function testDesktopContextMenu(platform) {
   assert.ok(requests.some(r => r.route === '/diagnostic/open-logs'), 'open-logs posts to /diagnostic/open-logs');
 }
 
+async function testCommunityFeaturesAndOfficialEmoteExclusion(platform) {
+  // 1. desktop_assistant: official randomEmoteProbability > 0 auto-disables community auto_emote, tracks APM, and keeps Alt+1..5 hotkeys active
+  {
+    const source = renderFrontend('desktop_assistant.js', platform);
+    const listeners = new Map();
+    let now = 1_000_000;
+    const win = {
+      document: {},
+      localStorage: { getItem: () => null, setItem() {} },
+      setTimeout: () => 1,
+      clearTimeout() {},
+      setInterval: () => 1,
+      clearInterval() {},
+      addEventListener(type, fn) { listeners.set(type, fn); },
+    };
+    let settings = {
+      enabled: false,
+      auto_click_balance: false,
+      auto_click_below: 1000,
+      auto_click_above: 2000,
+      auto_chest: false,
+      auto_emote: true,
+      auto_emote_interval: 1,
+      auto_emote_random: false,
+      auto_emote_slots: 31,
+      emote_hotkeys: true,
+      threshold: 1000,
+      speed: 5,
+    };
+    const configured = [];
+    const sentEmotes = [];
+    const ticks = [];
+    const atlas = {
+      ready: Promise.resolve(),
+      officialUser: { value: { character: { id: 101, name: '守岸人' } } },
+      viewUser: u => u,
+      async request(route, body) {
+        if (route === '/assistant/state' || route === '/assistant/renderer-start') return { settings: { ...settings }, runtime: {}, rooms: [], weekly: { normal: [] } };
+        if (route === '/assistant/configure') { configured.push(body); settings = { ...settings, ...body.settings }; return { settings: { ...settings }, runtime: {} }; }
+        if (route === '/assistant/tick') { ticks.push(body); return { allowed: false, settings: { ...settings }, runtime: {} }; }
+        return {};
+      },
+    };
+    const FakeDate = class extends Date { static now() { return now; } };
+    const ctx = vm.createContext({ window: win, Date: FakeDate, Math, Map, Set, Number, Promise, Array, String, JSON, console });
+    vm.runInContext(source + ';globalThis.make = createDesktopAssistant;', ctx);
+    const assistant = ctx.make({
+      window: win,
+      ref: value => ({ value }),
+      atlas,
+      officialSettings: () => ({ randomEmoteProbability: 45 }),
+    });
+    await assistant.startMain({
+      total: () => 10,
+      balance: () => 100,
+      account: () => 'acc',
+      loggedIn: () => true,
+      blocked: () => false,
+      press() {},
+      release() {},
+      chestCost: 1000,
+      emotes: () => [{ id: 1, name: '比心.png', src: '/e1.png' }],
+      sendEmote(e) { sentEmotes.push(e); },
+      currentMonitor: async () => null,
+      listenClicks: () => () => {},
+      listenRoom: () => {},
+      listenJoin: async () => {},
+    });
+    await Promise.resolve();
+    assert.ok(configured.some(c => c.settings?.auto_emote === false), 'auto-disables community auto_emote when official randomEmoteProbability > 0');
+    assistant.userClick(5);
+    assert.equal(sentEmotes.length, 0, 'community auto-emote suppressed when official setting active');
+    assert.equal(assistant.liveApm(), 5, 'tracks sliding-window APM even while auto_emote is off');
+    assert.equal(assistant.onGlobalKey('AltLeft', true), false);
+    assert.equal(assistant.onGlobalKey('Digit1', true), true, 'Alt+1 hotkey still fires');
+    assert.equal(sentEmotes.length, 1);
+    listeners.get('pagehide')?.();
+  }
+
+  // 2. assistant_dashboard: Item 2.2 banner & disabled controls, Item 3.2 daily report, Item 2.4 formations & room note, Item 2.3 presets, Item 2.1 lightbox/toggle/backup/dropzone, Item 3.4 packager, Item 3.5 OBS widget
+  {
+    const source = renderFrontend('assistant_dashboard.js', platform);
+    const { win, doc, intervals } = createMockWindow();
+    const state = {
+      session: 20,
+      session_chests: 2,
+      current_apm: 140,
+      active_character: '椿',
+      rewards: [],
+      rooms: [{ code: '888888', host: 'Bob', favorite: false, note: '旧备注' }],
+      weekly: { normal: [{ date: '2026-12-02', count: 950 }] },
+      daily_report: {
+        date: '2026-12-02',
+        clicks: 950,
+        apm: 140,
+        peak_apm: 210,
+        chests: 2,
+        active_minutes: 15,
+        active_character: '椿',
+        rank: '漂泊摸鱼人',
+        top_emotes: [{ name: '比心', count: 4 }],
+      },
+      settings: {
+        enabled: true, auto_chest: true, auto_emote: false, auto_emote_interval: 25,
+        auto_emote_random: true, auto_emote_slots: 31, emote_hotkeys: true,
+        threshold: 1000, prerelease_updates: true, speed: 5,
+      },
+      runtime: { logged_in: true, balance: 2000, total: 950, emote: { sent: 0, remaining: 10, reason: 'official-enabled', slots: ['比心'] } },
+    };
+    const obsCalls = [];
+    const noteCalls = [];
+    const arrangeCalls = [];
+    const toggleCalls = [];
+    const base64Imports = [];
+    const transformCalls = [];
+    const atlas = {
+      enabled: { value: true },
+      busy: { value: false },
+      cacheReady: { value: true },
+      officialUser: { value: { accessory: { id: 88, name: 'Hat' } } },
+      selection: { value: { accessory: { id: 88, name: 'Hat' } } },
+      roomLayout: { value: { positions: {}, hidden: {}, scale: 1, opacity: 1, nameScale: 1, arrangeMode: 'flank' } },
+      perf: { value: { fpsCap: 60, idlePause: true } },
+      listAccessoryTransforms: () => [{ id: '88', name: 'Hat', dx: 0, dy: 0, scale: 1, rotate: 0 }],
+      accessoryTransform: () => ({ dx: 0, dy: 0, scale: 1, rotate: 0 }),
+      setAccessoryTransform(patch) { transformCalls.push(patch); },
+      resetAccessoryTransform() { transformCalls.push({ reset: true }); },
+      requestRoomArrange(mode) { arrangeCalls.push(mode); },
+      exportBackup: () => ({ version: 1, localPresets: [{ preset_id: -1 }], accessoryTransforms: {} }),
+      importBackup: () => ({ presets: 1, transforms: 0, favorites: 0 }),
+      assetUrl: ref => `http://127.0.0.1/${ref}`,
+      prepare: async () => ({}),
+      async toggleCustomResource(id, en) { toggleCalls.push({ id, en }); return { id, enabled: en }; },
+      async importCustomResourceBytes(data, name) { base64Imports.push({ data, name }); return { name: 'PackDemo', item_count: 1 }; },
+      async request(route) {
+        if (route === '/custom/status') {
+          return {
+            atlas_count: 1,
+            asset_count: 2,
+            packs: [{
+              id: 'mod-demo',
+              name: 'DemoPack',
+              enabled: true,
+              item_count: 1,
+              asset_count: 2,
+              items: [{ id: 'item-1', name: 'DemoChar', type: 'character', icon: 'custom-assets/mod-demo/icon.png', assets: { icon: 'custom-assets/mod-demo/icon.png', body1: 'custom-assets/mod-demo/body1.png' } }],
+            }],
+          };
+        }
+        if (route === '/community/version') return { current: '1.4.2-beta.1' };
+        if (route === '/official/update-check') return { currentVersion: '1.0.6', latestVersion: '1.0.6' };
+        if (route === '/update/status') return { current: '1.4.2-beta.1', github_version: '1.4.2-beta.1' };
+        return {};
+      },
+    };
+    const ctx = vm.createContext({
+      window: win, Math, Object, Array, String, Number, Boolean, Date, Promise, Error, Set, Map, JSON, console,
+      Uint8Array, Uint32Array, DataView, Blob: class { constructor(parts, opts) { this.parts = parts; this.type = opts?.type; } },
+      TextEncoder, TextDecoder,
+    });
+    vm.runInContext(source + ';globalThis.createDash = createAssistantDashboard;', ctx);
+    const dash = ctx.createDash({
+      window: win,
+      version: '1.4.2-beta.1',
+      atlas,
+      getState: async () => JSON.parse(JSON.stringify(state)),
+      configure: async c => { Object.assign(state.settings, c); return state; },
+      reset: async () => state,
+      join: async () => {},
+      favorite: async () => state,
+      deleteRoom: async () => [],
+      setRoomNote: async (code, note) => { noteCalls.push({ code, note }); return state; },
+      getObsWidget: async theme => { obsCalls.push(theme); return { url: `http://127.0.0.1:43229/obs-widget?token=t&theme=${theme}` }; },
+      officialRandomEmoteProbability: () => 45,
+      liveApm: () => 155,
+    });
+    await new Promise(r => global.setTimeout(r, 25));
+
+    // Automation tab: Item 2.2 disabled UI & banner
+    dash.showTab('automation');
+    await new Promise(r => global.setTimeout(r, 15));
+    const banner = doc.body.querySelector('[data-official-emote-banner]');
+    assert.equal(banner.hidden, false);
+    assert.ok(banner.textContent.includes('45%'));
+    const autoEmoteBox = doc.body.querySelectorAll('input').find(i => i.getAttribute('aria-label') === '打字自动表情');
+    const hotkeyBox = doc.body.querySelectorAll('input').find(i => i.getAttribute('aria-label') === 'Alt+1～5 快捷表情');
+    assert.equal(autoEmoteBox.disabled, true);
+    assert.equal(hotkeyBox.disabled, false);
+
+    // Records tab: Item 3.2 daily report
+    dash.showTab('records');
+    await new Promise(r => global.setTimeout(r, 15));
+    const reportCard = doc.body.querySelector('[data-daily-report]');
+    assert.ok(reportCard.textContent.includes('漂泊摸鱼人'));
+    assert.ok(reportCard.textContent.includes('210'));
+
+    // Rooms tab: Item 2.4 4 formations + note
+    dash.showTab('rooms');
+    await new Promise(r => global.setTimeout(r, 15));
+    const flankBtn = doc.body.querySelector('[data-arrange-mode="flank"]');
+    const cornerBtn = doc.body.querySelector('[data-arrange-mode="corner"]');
+    flankBtn.onclick(); cornerBtn.onclick();
+    assert.deepEqual([...arrangeCalls], ['flank', 'corner']);
+    const noteBtn = doc.body.querySelectorAll('button').find(b => b.textContent === '备注');
+    noteBtn.onclick();
+    const noteInput = doc.body.querySelector('[data-room-note-input="888888"]');
+    noteInput.value = '固定车队';
+    doc.body.querySelectorAll('button').find(b => b.textContent === '保存').onclick();
+    await new Promise(r => global.setTimeout(r, 15));
+    assert.deepEqual(noteCalls.map(x => ({ ...x })), [{ code: '888888', note: '固定车队' }]);
+
+    // Mods tab: Item 2.3 presets, Item 2.1 toggle/lightbox/packager
+    dash.showTab('mods');
+    await new Promise(r => global.setTimeout(r, 25));
+    doc.body.querySelectorAll('button').find(b => b.textContent === '头顶').onclick();
+    assert.deepEqual({ ...transformCalls.at(-1) }, { dx: 0, dy: -60, scale: 1, rotate: 0 });
+    const modToggle = doc.body.querySelector('[data-mod-toggle="mod-demo"]');
+    modToggle.checked = false;
+    await modToggle.onchange();
+    assert.deepEqual(toggleCalls.map(x => ({ ...x })), [{ id: 'mod-demo', en: false }]);
+    doc.body.querySelector('.wt-mod-item').onclick();
+    const lb = doc.body.querySelector('.wt-lightbox');
+    assert.ok(lb, 'lightbox opens on item click');
+    assert.equal(lb.querySelectorAll('.wt-lightbox-frame').length, 2, 'shows all item frames');
+    doc.dispatchEvent({ type: 'keydown', key: 'Escape' });
+    assert.equal(doc.body.querySelector('.wt-lightbox'), null, 'Escape closes lightbox');
+
+    // Packager: magic byte check + ZIP base64 build & import
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
+    const pkInput = doc.body.querySelector('[data-pk-files]');
+    pkInput.files = [{ name: 'hero.png', bytes: pngBytes }];
+    await pkInput.onchange();
+    const pkName = doc.body.querySelector('[data-pk-pack-name]');
+    pkName.value = 'AutoPack';
+    await doc.body.querySelectorAll('button').find(b => b.textContent === '打包并直接导入').onclick();
+    assert.equal(base64Imports.length, 1);
+    assert.equal(base64Imports[0].name, 'AutoPack.zip');
+
+    // System tab: Item 3.5 OBS widget
+    dash.showTab('system');
+    await new Promise(r => global.setTimeout(r, 25));
+    assert.equal(obsCalls[0], 'dark');
+    assert.ok(doc.body.querySelector('[data-obs-url]').value.includes('theme=dark'));
+    await doc.body.querySelectorAll('button').find(b => b.textContent === '极简透明').onclick();
+    assert.equal(obsCalls.at(-1), 'minimal');
+
+    dash.close();
+    for (const id of intervals) global.clearInterval(id);
+  }
+}
+
 (async () => {
   for (const platform of ['mac', 'win']) {
     await testDashboard(platform);
@@ -1323,6 +1593,7 @@ async function testDesktopContextMenu(platform) {
     await testDriverBalanceHybridAndSoftUpdate(platform);
     await testBalanceInitialAndLoggedOutGuard(platform);
     await testDesktopContextMenu(platform);
+    await testCommunityFeaturesAndOfficialEmoteExclusion(platform);
   }
   console.log('dashboard, context menu, and emote regression passed (macOS + Windows): Mod tab rename, update action order, settings cards/decoupling, balance hysteresis, hybrid room history, soft update dismissal + menu parity');
 })().catch(error => {

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import { extractApplicationPayload } from './extract-assets.mjs';
 import { getRegionProfile } from './regions.mjs';
 
 const root = fileURLToPath(new URL('../macos/', import.meta.url));
@@ -384,7 +385,7 @@ async function installerBytes(lock, options, work, profile) {
   if (options.installer) return { filename: path.resolve(options.installer), bytes: await readFile(options.installer) };
   const filename = installerCachePath(lock.installer.url, work, profile);
   if (!options.updateLock && await exists(filename)) return { filename, bytes: await readFile(filename) };
-  const bytes = await downloadInstaller(lock, { profile, updateLock: options.updateLock });
+  const bytes = await downloadInstaller(lock, { profile, updateLock: options.updateLock, fetcher: options.fetcher });
   await mkdir(path.dirname(filename), { recursive: true });
   await writeFile(`${filename}.download`, bytes);
   await rename(`${filename}.download`, filename);
@@ -395,11 +396,13 @@ export async function syncUpstream(options = {}, projectRoot = root) {
   const profile = options.profile || getRegionProfile();
   const lockPath = path.join(projectRoot, profile.upstreamLock);
   const current = validateLock(JSON.parse(await readFile(lockPath, 'utf8')), profile);
-  const latest = options.check || options.updateLock ? await discoverUpstream(fetch, profile) : current;
+  const latest = options.check || options.updateLock ? await discoverUpstream(options.fetcher || fetch, profile) : current;
   const comparison = compareUpstream(current, latest);
   if (options.check) return comparison;
   const target = options.updateLock ? latest : current;
-  const sevenzip = findSevenZip(options.sevenzip);
+  const sevenzip = (options.extractAssets && (!options.updateLock || options.extractExecutable))
+    ? (options.sevenzip || '')
+    : findSevenZip(options.sevenzip);
   const work = path.join(projectRoot, '.work');
   await mkdir(work, { recursive: true });
   const { filename, bytes } = await installerBytes(target, options, work, profile);
@@ -417,27 +420,44 @@ export async function syncUpstream(options = {}, projectRoot = root) {
   const frontend = path.join(projectRoot, profile.frontendDir);
   const backup = path.join(staging, 'previous-frontend');
   try {
-    const projectExtractor = path.join(projectRoot, 'scripts/extract-assets.mjs');
-    const extractor = existsSync(projectExtractor)
-      ? projectExtractor
-      : fileURLToPath(new URL('./extract-assets.mjs', import.meta.url));
-    const result = spawnSync(process.execPath, [extractor,
-      '--installer', filename, '--sevenzip', sevenzip, '--output', output], { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
-    if (result.error) throw result.error;
-    if (result.status !== 0) throw new Error(`${profile.region} 资源提取失败：${result.stderr.trim() || result.stdout.trim()}`);
-    const extracted = JSON.parse(result.stdout);
+    let extracted;
+    if (options.extractAssets) {
+      extracted = await options.extractAssets({ filename, sevenzip, output, bytes });
+      await mkdir(output, { recursive: true });
+    } else {
+      const projectExtractor = path.join(projectRoot, 'scripts/extract-assets.mjs');
+      const extractor = existsSync(projectExtractor)
+        ? projectExtractor
+        : fileURLToPath(new URL('./extract-assets.mjs', import.meta.url));
+      const result = spawnSync(process.execPath, [extractor,
+        '--installer', filename, '--sevenzip', sevenzip, '--output', output], { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+      if (result.error) throw result.error;
+      if (result.status !== 0) throw new Error(`${profile.region} 资源提取失败：${result.stderr.trim() || result.stdout.trim()}`);
+      extracted = JSON.parse(result.stdout);
+      await writeFile(path.join(work, profile.id === 'cn' ? 'upstream-extraction.json' : `upstream-${profile.id}-extraction.json`), result.stdout);
+    }
     const hadFrontend = await exists(frontend);
     if (hadFrontend) await rename(frontend, backup);
     try { await rename(output, frontend); }
     catch (error) { if (hadFrontend) await rename(backup, frontend); throw error; }
     if (options.updateLock) {
       target.schemaVersion = 2;
-      // Same-version reruns keep the verified Windows executable fingerprint;
-      // a new version clears it so release cannot ship an unverified PE.
-      if (!comparison.changed && current.platforms) target.platforms = current.platforms;
+      const extractExe = options.extractExecutable || extractApplicationPayload;
+      const signExe = options.signatureCheck || verifyPublisher;
+      const { bytes: exeBytes } = await extractExe(bytes, sevenzip);
+      signExe(exeBytes);
+      const exeSha256 = createHash('sha256').update(exeBytes).digest('hex');
+      target.platforms = {
+        windows: {
+          executable: {
+            sha256: exeSha256,
+            size: exeBytes.length,
+          },
+          adapterNotes: `${profile.region === 'CN' ? '国服' : '国际服'} ${target.version} 官方主程序指纹；由 sync-upstream 自动提取并校验。`,
+        },
+      };
       await writeFile(lockPath, `${JSON.stringify(target, null, 2)}\n`);
     }
-    await writeFile(path.join(work, profile.id === 'cn' ? 'upstream-extraction.json' : `upstream-${profile.id}-extraction.json`), result.stdout);
     return { ...comparison, version: target.version, region: target.region, files: extracted.count, staticReferences: extracted.staticReferences };
   } finally { await rm(staging, { recursive: true, force: true }); }
 }

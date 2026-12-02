@@ -247,6 +247,139 @@ pub fn merge_or_official(official: &Value, root: &Path, region: &str) -> (Value,
         }
     }
 }
+const PACK_STATE_FILE: &str = ".pack-state.json";
+const MAX_BASE64_DECODED_BYTES: usize = 32 * 1024 * 1024;
+static BASE64_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn read_disabled_packs(root: &Path) -> std::collections::BTreeSet<String> {
+    let Ok(raw) = fs::read(root.join(PACK_STATE_FILE)) else {
+        return std::collections::BTreeSet::new();
+    };
+    let Ok(parsed) = serde_json::from_slice::<Value>(&raw) else {
+        return std::collections::BTreeSet::new();
+    };
+    parsed
+        .get("disabled")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect()
+}
+
+fn write_disabled_packs(root: &Path, disabled: &std::collections::BTreeSet<String>) -> Result<(), String> {
+    fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    let dest = root.join(PACK_STATE_FILE);
+    let seq = BASE64_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = root.join(format!(".pack-state.tmp-{}-{seq}", std::process::id()));
+    let body = serde_json::to_vec_pretty(&json!({
+        "disabled": disabled.iter().collect::<Vec<_>>()
+    }))
+    .map_err(|e| e.to_string())?;
+    fs::write(&tmp, body).map_err(|e| e.to_string())?;
+    if let Err(err) = fs::rename(&tmp, &dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    Ok(())
+}
+
+pub fn set_pack_enabled(root: &Path, pack_id: &str, enabled: bool) -> Result<bool, String> {
+    text(Some(&json!(pack_id)), "Mod ID", 64, true)?;
+    let target = root.join(pack_id);
+    if !target.is_dir() || target.parent() != Some(root) {
+        return Err("未找到该 Mod".into());
+    }
+    let mut disabled = read_disabled_packs(root);
+    if enabled {
+        disabled.remove(pack_id);
+    } else {
+        disabled.insert(pack_id.to_string());
+    }
+    write_disabled_packs(root, &disabled)?;
+    Ok(enabled)
+}
+
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let trimmed = input.trim();
+    let payload = if trimmed.starts_with("data:") {
+        trimmed
+            .split_once(";base64,")
+            .map(|(_, rest)| rest)
+            .ok_or_else(|| "Base64 数据格式无效".to_string())?
+    } else {
+        trimmed
+    };
+    let clean: Vec<u8> = payload
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.is_empty() || clean.len() % 4 != 0 {
+        return Err("Base64 编码长度无效".into());
+    }
+    let padding = if clean.ends_with(b"==") {
+        2
+    } else if clean.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    let estimated = (clean.len() / 4) * 3 - padding;
+    if estimated > MAX_BASE64_DECODED_BYTES {
+        return Err("上传的 ZIP 包超过 32MB 限制".into());
+    }
+    fn b64_val(b: u8) -> Result<u8, String> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("Base64 包含非法字符".into()),
+        }
+    }
+    let mut out = Vec::with_capacity(estimated);
+    let chunks = clean.len() / 4;
+    for (idx, chunk) in clean.chunks_exact(4).enumerate() {
+        let is_last = idx + 1 == chunks;
+        if (chunk[0] == b'=' || chunk[1] == b'=')
+            || (!is_last && (chunk[2] == b'=' || chunk[3] == b'='))
+        {
+            return Err("Base64 填充位无效".into());
+        }
+        let a = b64_val(chunk[0])?;
+        let b = b64_val(chunk[1])?;
+        match (chunk[2], chunk[3]) {
+            (b'=', b'=') => {
+                out.push((a << 2) | (b >> 4));
+            }
+            (c3, b'=') => {
+                let c = b64_val(c3)?;
+                out.push((a << 2) | (b >> 4));
+                out.push(((b & 0x0f) << 4) | (c >> 2));
+            }
+            (c3, c4) => {
+                let c = b64_val(c3)?;
+                let d = b64_val(c4)?;
+                out.push((a << 2) | (b >> 4));
+                out.push(((b & 0x0f) << 4) | (c >> 2));
+                out.push(((c & 0x03) << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn install_archive_base64(base64_zip: &str, root: &Path, region: &str) -> Result<Summary, String> {
+    let bytes = decode_base64(base64_zip)?;
+    let seq = BASE64_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp_zip = std::env::temp_dir().join(format!("wuwa-mod-upload-{}-{seq}.zip", std::process::id()));
+    fs::write(&temp_zip, &bytes).map_err(|e| e.to_string())?;
+    let result = install_archive(&temp_zip, root, region);
+    let _ = fs::remove_file(&temp_zip);
+    result
+}
+
 /// 管理面板用：每个包的条目明细 + 可直接渲染的缩略图引用。
 /// 引用格式与 catalog 里的 `url` 完全一致，前端用同一套解析还原成本地文件。
 pub fn list_details(root: &Path, region: &str) -> Result<Vec<Value>, String> {
@@ -258,6 +391,7 @@ pub fn list_details(root: &Path, region: &str) -> Result<Vec<Value>, String> {
         Err(error) => return Err(error.to_string()),
     };
     directories.sort();
+    let disabled = read_disabled_packs(root);
     let mut packs = Vec::new();
     for path in directories {
         if !path.is_dir()
@@ -275,6 +409,15 @@ pub fn list_details(root: &Path, region: &str) -> Result<Vec<Value>, String> {
         let mut items = Vec::new();
         for item in pack["items"].as_array().into_iter().flatten() {
             let assets = item["assets"].as_object();
+            let mut assets_map = serde_json::Map::new();
+            for (key, value) in assets.into_iter().flatten() {
+                if let Some(path_str) = value.as_str() {
+                    assets_map.insert(
+                        key.clone(),
+                        json!(format!("custom-assets/{pack_id}/{}", path_str.trim_start_matches("assets/"))),
+                    );
+                }
+            }
             let primary = ["icon", "preview", "image", "body1"]
                 .iter()
                 .find_map(|key| assets.and_then(|assets| assets.get(*key)))
@@ -285,11 +428,13 @@ pub fn list_details(root: &Path, region: &str) -> Result<Vec<Value>, String> {
                 "name": item["name"],
                 "type": item["type"],
                 "icon": format!("custom-assets/{pack_id}/{}", primary.trim_start_matches("assets/")),
+                "assets": Value::Object(assets_map),
             }));
         }
         packs.push(json!({
             "id": summary.id,
             "name": summary.name,
+            "enabled": !disabled.contains(&summary.id),
             "item_count": summary.item_count,
             "asset_count": summary.asset_count,
             "items": items,
@@ -303,7 +448,12 @@ pub fn remove_pack(root: &Path, pack_id: &str) -> Result<(), String> {
     if !target.is_dir() || target.parent() != Some(root) {
         return Err("未找到该 Mod".into());
     }
-    fs::remove_dir_all(target).map_err(|e| e.to_string())
+    fs::remove_dir_all(target).map_err(|e| e.to_string())?;
+    let mut disabled = read_disabled_packs(root);
+    if disabled.remove(pack_id) {
+        let _ = write_disabled_packs(root, &disabled);
+    }
+    Ok(())
 }
 fn hash(seed: &str) -> u64 {
     let mut hash: u64 = 14695981039346656037;
@@ -433,6 +583,7 @@ fn materialize(
 pub fn merge_official(official: &Value, root: &Path, region: &str) -> Result<Value, String> {
     // 先收集包，再决定要不要碰官方数据。没有 Mod 的用户走的是纯透传路径：
     // 官方结构怎么变都不该因为「Mod 叠加」这一步失败。
+    let disabled = read_disabled_packs(root);
     let mut packs = Vec::new();
     if let Ok(directories) = fs::read_dir(root) {
         let mut directories = directories
@@ -446,7 +597,7 @@ pub fn merge_official(official: &Value, root: &Path, region: &str) -> Result<Val
             if dir
                 .file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with('.'))
+                .is_some_and(|name| name.starts_with('.') || disabled.contains(name))
             {
                 continue;
             }
@@ -1018,5 +1169,66 @@ mod tests {
         assert_eq!(asset_mime_type(Path::new("a.webp")), "image/webp");
         assert_eq!(asset_mime_type(Path::new("a.json")), "application/octet-stream");
         let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn toggle_pack_base64_import_and_item_assets_work() {
+        use zip::{write::SimpleFileOptions, ZipWriter};
+        let root = temp_dir("b1");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source");
+        write_pack(&source, "PackOne", "ANY", sample_items());
+        let mut zip_buf = Vec::new();
+        {
+            let mut zip = ZipWriter::new(std::io::Cursor::new(&mut zip_buf));
+            for name in [
+                "manifest.json",
+                "items.json",
+                "assets/body.png",
+                "assets/head.png",
+                "assets/ears.png",
+                "assets/happy.png",
+            ] {
+                zip.start_file(name, SimpleFileOptions::default()).unwrap();
+                zip.write_all(&fs::read(source.join(name)).unwrap()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        fn encode_b64(bytes: &[u8]) -> String {
+            const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in bytes.chunks(3) {
+                let b0 = chunk[0];
+                let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+                let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+                out.push(TABLE[(b0 >> 2) as usize] as char);
+                out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+                out.push(if chunk.len() > 1 { TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char } else { '=' });
+                out.push(if chunk.len() > 2 { TABLE[(b2 & 0x3f) as usize] as char } else { '=' });
+            }
+            out
+        }
+
+        assert_eq!(decode_base64("data:application/zip;base64,SGVs bG8=").unwrap(), b"Hello");
+        assert!(decode_base64("not_valid!").is_err());
+
+        let dest = root.join("mods");
+        let b64 = format!("data:application/zip;base64,{}", encode_b64(&zip_buf));
+        let summary = install_archive_base64(&b64, &dest, "CN").unwrap();
+        let details = list_details(&dest, "CN").unwrap();
+        assert_eq!(details.len(), 1);
+        assert_eq!(details[0]["enabled"], true);
+        assert!(details[0]["items"][0]["assets"]["body1"].as_str().unwrap().starts_with("custom-assets/"));
+
+        assert_eq!(set_pack_enabled(&dest, &summary.id, false).unwrap(), false);
+        let disabled_details = list_details(&dest, "CN").unwrap();
+        assert_eq!(disabled_details[0]["enabled"], false);
+        let merged_disabled = merge_official(&official(), &dest, "CN").unwrap();
+        assert_eq!(merged_disabled["atlas"], official()["atlas"]);
+
+        assert_eq!(set_pack_enabled(&dest, &summary.id, true).unwrap(), true);
+        let merged_enabled = merge_official(&official(), &dest, "CN").unwrap();
+        assert!(merged_enabled["atlas"].as_array().unwrap().len() > official()["atlas"].as_array().unwrap().len());
+        let _ = fs::remove_dir_all(root);
     }
 }

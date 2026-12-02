@@ -305,10 +305,14 @@ pub fn run() {
             ));
             let atlas_state = fullatlas::FullAtlasState::new(app.path().app_data_dir()?, region)?;
             atlas_state.ensure_initial_sync();
+            let service_for_assets = atlas_state.service();
             app.manage(atlas_state);
             // 本地图片（官方缓存与 Mod 资源）走本机回环 HTTP：asset:// 在 WKWebView 里取不到，
             // 而官方渲染器只把 http(s)/asset 原样交给 <img>。
-            app.manage(mod_assets::start(app.path().app_data_dir()?));
+            app.manage(mod_assets::start(
+                app.path().app_data_dir()?,
+                service_for_assets,
+            ));
             app.manage(shortcuts::ShortcutStore::open(
                 app.path().app_config_dir()?.join("shortcuts.json"),
             )?);

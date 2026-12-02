@@ -6,15 +6,57 @@ function resolveBalanceAutoClick(settings,balance) {
   return null;
 }
 
-function createDesktopAssistant({ref, window, atlas, displayName=(type,name)=>name}) {
-  const VERSION='1.4.1', updateRequired=ref(false);
+function createDesktopAssistant({ref, window, atlas, displayName=(type,name)=>name, officialSettings}) {
+  const VERSION='1.4.2-beta.1', updateRequired=ref(false);
   const DISMISSED_UPDATE_KEY='wuwatappo-dismissed-update-v1',COMMUNITY_CHECK_INTERVAL_MS=8*3600*1000;
   const state=ref({settings:__WUWA_ASSISTANT_DEFAULTS__});
   const request=(action,body={})=>atlas.request('/assistant/'+action,body);
-  const ready=atlas.ready.then(()=>request('state')).then(v=>{state.value=v;updateRequired.value=!!v.update_required;});
+  let officialAutoDisabling=false;
+  function officialRandomEmoteProbability(){
+    let raw=null;
+    try{if(typeof officialSettings==='function')raw=officialSettings();}catch{}
+    if(!raw||typeof raw!=='object'){
+      try{raw=JSON.parse(window.localStorage?.getItem('wuwatappo-settings')||'{}');}catch{raw=null;}
+    }
+    const prob=Number(raw?.randomEmoteProbability);
+    return Number.isFinite(prob)?Math.max(0,Math.min(100,prob)):0;
+  }
+  function syncOfficialEmoteExclusion(){
+    if(officialRandomEmoteProbability()<=0)return false;
+    emoteStats.reason='official-enabled';
+    if(state.value.settings?.auto_emote===true&&!officialAutoDisabling){
+      officialAutoDisabling=true;
+      request('configure',{settings:{auto_emote:false}}).then(v=>{if(v)state.value=v;}).catch(()=>{}).finally(()=>{officialAutoDisabling=false;});
+    }
+    return true;
+  }
+  const ready=atlas.ready.then(()=>request('state')).then(v=>{state.value=v;updateRequired.value=!!v.update_required;syncOfficialEmoteExclusion();});
   let started=false,disposed=false,timer=null,mainDependencies=null,sent=0,confirmed=0,lastObserve=0,balancePaused=false,balancePolicyActive=false;
   let dashboard=null,updateDialog=null,autoSide=null,autoUntil=0,flushing=null,globalKeyHandler=null;
   const readyButtons=new Map(),retryAfter=new Map();
+  const clickSamples=[];
+  let pendingEmoteDeltas={};
+  function currentApm(now=Date.now()){
+    while(clickSamples.length&&now-clickSamples[0].ts>=60000)clickSamples.shift();
+    let total=0;for(const sample of clickSamples)total+=sample.delta;
+    return total;
+  }
+  function recordEmoteDelta(item){
+    const raw=String(displayName('emote',item?.name)||item?.name||'').replace(/\.(png|webp|gif|jpe?g)$/i,'').trim();
+    if(!raw)return;
+    pendingEmoteDeltas[raw]=(pendingEmoteDeltas[raw]||0)+1;
+  }
+  function drainEmoteDeltas(){
+    const keys=Object.keys(pendingEmoteDeltas);
+    if(!keys.length)return null;
+    const out={...pendingEmoteDeltas};pendingEmoteDeltas={};
+    return out;
+  }
+  function activeCharacterName(){
+    const ch=atlas?.viewUser?.(atlas?.officialUser?.value)?.character;
+    if(!ch?.name)return '';
+    return String(displayName('character_skin',ch.name)||ch.name||'').replace(/\.(png|webp|gif|jpe?g)$/i,'').trim();
+  }
   // 打字/点击自动表情：跟随桌宠真实的 localClickCount 递增计数触发（可选±40%随机或固定间隔），
   // 不探测其他应用的焦点，不申请辅助功能权限；自动点击（F24）同步屏蔽且发完表情后短暂停避。
   const emoteStats={clicks:0,sent:0,remaining:0,reason:'waiting-input',slots:[]};
@@ -53,12 +95,15 @@ function createDesktopAssistant({ref, window, atlas, displayName=(type,name)=>na
     if(mainDependencies?.blocked?.())return false;
     emoteYieldUntil=Date.now()+350;
     mainDependencies.sendEmote(item);emoteStats.sent++;emoteStats.reason='hotkey';
+    recordEmoteDelta(item);
     return true;
   }
   function userClick(step=1){
     if(virtualClicking||!started||disposed)return;
     const delta=Math.max(1,Math.round(Number(step)||1));
+    clickSamples.push({ts:Date.now(),delta});
     emoteStats.clicks+=delta;
+    if(syncOfficialEmoteExclusion())return;
     const s=state.value.settings||{};
     if(!s.auto_emote||updateRequired.value||mainDependencies?.blocked?.())return;
     const all=(mainDependencies.emotes?.()||[]).slice(0,5);
@@ -83,6 +128,7 @@ function createDesktopAssistant({ref, window, atlas, displayName=(type,name)=>na
     mainDependencies.sendEmote(chosen);
     emoteStats.sent++;
     emoteStats.reason='sent';
+    recordEmoteDelta(chosen);
   }
   const OUTBOX='wuwatappo-confirmed-rewards-v2';
   let outbox=[];
@@ -107,14 +153,19 @@ function createDesktopAssistant({ref, window, atlas, displayName=(type,name)=>na
       outbox.push(reward);saveOutbox();
     }catch(error){console.warn('[assistant] reward history pending',error);}
   }
-  function observation(d){return {total:Number(d.total()),balance:Number(d.balance()),account:d.account(),
-    logged_in:!!d.loggedIn(),chests:d.chests?.()||{},emote:currentEmoteSnapshot(),balance_paused:balancePaused};}
+  function observation(d){
+    const ch=activeCharacterName();
+    return {total:Number(d.total()),balance:Number(d.balance()),account:d.account(),
+      logged_in:!!d.loggedIn(),chests:d.chests?.()||{},emote:currentEmoteSnapshot(),balance_paused:balancePaused,
+      apm:currentApm(),...(ch?{active_character:ch}:{})};
+  }
   async function flush(){
     if(!mainDependencies)return;
     if(flushing)return flushing;
     flushing=(async()=>{
       await mainDependencies.persistOriginal?.();
-      const body={...observation(mainDependencies),flush:true,sent,confirmed};sent=confirmed=0;
+      const deltas=drainEmoteDeltas();
+      const body={...observation(mainDependencies),flush:true,sent,confirmed,...(deltas?{emote_deltas:deltas}:{})};sent=confirmed=0;
       await request('observe',body);await drainRewards();
     })().finally(()=>{flushing=null;});
     return flushing;
@@ -204,7 +255,9 @@ function createDesktopAssistant({ref, window, atlas, displayName=(type,name)=>na
           }else if(nextSignal===false)balancePaused=true;
           else if(nextSignal===true)balancePaused=false;
         }
-        const now=Date.now(),body={sent,confirmed,emote:currentEmoteSnapshot(),balance_paused:balancePaused};sent=confirmed=0;
+        syncOfficialEmoteExclusion();
+        const now=Date.now(),deltas=drainEmoteDeltas(),ch=activeCharacterName();
+        const body={sent,confirmed,emote:currentEmoteSnapshot(),balance_paused:balancePaused,apm:currentApm(),...(ch?{active_character:ch}:{}),...(deltas?{emote_deltas:deltas}:{})};sent=confirmed=0;
         if(now-lastObserve>=1000){Object.assign(body,observation(d));lastObserve=now;await drainRewards();}
         const result=await request('tick',body);state.value={...state.value,...result};
         syncEmoteTarget();
@@ -311,6 +364,10 @@ function createDesktopAssistant({ref, window, atlas, displayName=(type,name)=>na
       configure:async changes=>{state.value=await request('configure',{settings:changes});syncEmoteTarget();return state.value;},
       reset:()=>request('reset'),join:code=>window.__TAURI_INTERNALS__.invoke('plugin:event|emit',{event:'local-assistant-join',payload:code}),
       favorite:(code,favorite)=>request('favorite',{code,favorite}),deleteRoom,
+      setRoomNote:(code,note)=>request('room-note',{code,note}),
+      getObsWidget:(theme='dark')=>atlas.request('/assistant/obs-widget',{theme}),
+      officialRandomEmoteProbability,
+      liveApm:()=>currentApm(),
       onTabChange:next=>{lastTab=next;requestedTab=next;writeLastTab(next);},onClose:()=>{dashboard=null;}});
   }
   // 面板「控制台」页挂载点：把同一套界面内嵌进去，不再叠一层浮层。
@@ -329,6 +386,10 @@ function createDesktopAssistant({ref, window, atlas, displayName=(type,name)=>na
       configure:async changes=>{state.value=await request('configure',{settings:changes});syncEmoteTarget();return state.value;},
       reset:()=>request('reset'),join:code=>window.__TAURI_INTERNALS__.invoke('plugin:event|emit',{event:'local-assistant-join',payload:code}),
       favorite:(code,favorite)=>request('favorite',{code,favorite}),deleteRoom,
+      setRoomNote:(code,note)=>request('room-note',{code,note}),
+      getObsWidget:(theme='dark')=>atlas.request('/assistant/obs-widget',{theme}),
+      officialRandomEmoteProbability,
+      liveApm:()=>currentApm(),
       onTabChange:next=>{lastTab=next;requestedTab=next;writeLastTab(next);},onClose:()=>{dashboard=null;}});
   }
   async function pollPolicy(){
@@ -339,5 +400,6 @@ function createDesktopAssistant({ref, window, atlas, displayName=(type,name)=>na
   ready.then(pollPolicy).catch(()=>{});
   window.addEventListener('pagehide',()=>{disposed=true;closePanel();});
   return {ready,state,updateRequired,startMain,openPanel,mountConsole,closePanel,flush,flushBeforeSwitch,beginChest,chestSucceeded,
-    userClick,sendEmoteSlot,onGlobalKey:(key,pressed)=>globalKeyHandler?.(key,pressed)||false,emoteStats};
+    userClick,sendEmoteSlot,onGlobalKey:(key,pressed)=>globalKeyHandler?.(key,pressed)||false,emoteStats,
+    officialRandomEmoteProbability,liveApm:()=>currentApm()};
 }

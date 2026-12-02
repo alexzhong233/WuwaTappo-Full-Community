@@ -292,3 +292,45 @@ test('isTransientOfficialError classifies network timeouts vs permanent failures
   assert.equal(count, 4);
   assert.deepEqual(sleeps, [500, 1000, 2000]);
 });
+
+test('syncUpstream with --update-lock populates platforms.windows.executable hash and verifies signature', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'wuwa-upstream-updatelock-'));
+  try {
+    const baseLock = lock();
+    baseLock.installer.signature = undefined;
+    await writeFile(path.join(directory, 'upstream-cn.json'), JSON.stringify(validateLock(lock())));
+    const nextUrl = `${assetsOrigin}/app/release/WuwaTappo-cn_1.0.1_x64-setup.exe`;
+    const nextManifestUrl = `${assetsOrigin}/app/version-json/latest.json?t=2`;
+    const installerData = Buffer.from('fixture-installer-1.0.1');
+    const peData = Buffer.from('MZ-fixture-wuwa-app-1.0.1');
+    const signedPayloads = [];
+    const responses = [
+      { ok: true, json: async () => ({ code: 0, data: { assets_host: assetsOrigin } }) },
+      { ok: true, json: async () => ({ url: nextManifestUrl }) },
+      { ok: true, json: async () => ({ version: '1.0.1', platforms: { 'windows-x86_64': { url: nextUrl, signature } } }) },
+      { ok: true, arrayBuffer: async () => installerData },
+    ];
+    const result = await syncUpstream({
+      updateLock: true,
+      profile: { ...getRegionProfile('cn'), upstreamLock: 'upstream-cn.json', frontendDir: 'frontend-out' },
+      fetcher: async () => responses.shift(),
+      signatureCheck: buf => { signedPayloads.push(Buffer.from(buf)); },
+      extractAssets: async () => ({ count: 5, staticReferences: 1 }),
+      extractExecutable: async buf => {
+        assert.deepEqual(buf, installerData);
+        return { bytes: peData };
+      },
+    }, directory);
+
+    assert.equal(result.version, '1.0.1');
+    const written = JSON.parse(await readFile(path.join(directory, 'upstream-cn.json'), 'utf8'));
+    assert.equal(written.schemaVersion, 2);
+    assert.equal(written.platforms.windows.executable.sha256, createHash('sha256').update(peData).digest('hex'));
+    assert.equal(written.platforms.windows.executable.size, peData.length);
+    assert.equal(signedPayloads.length, 2);
+    assert.deepEqual(signedPayloads[0], installerData);
+    assert.deepEqual(signedPayloads[1], peData);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});

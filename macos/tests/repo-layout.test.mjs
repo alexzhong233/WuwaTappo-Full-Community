@@ -60,7 +60,7 @@ test('两个平台目录与跨平台入口都在位，且无 Python 或生成副
   assert.ok(existsSync(path.join(repoRoot, 'docs/windows/BUILD.md')), '缺少 Windows 专属构建说明');
   // 注入器、PE 重打包、快捷方式、服务核心与跨平台构建/同步入口只在根目录 shared/ 与 scripts/。
   for (const name of [
-    'shared/backend/src/injector.rs',
+    'shared/backend/src/injector/mod.rs',
     'shared/backend/src/pe_repack.rs',
     'shared/backend/src/lnk.rs',
     'shared/backend/src/demo_packs.rs',

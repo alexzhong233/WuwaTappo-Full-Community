@@ -6,11 +6,16 @@
  * 没跟着搬过去，前端照旧调用，服务端直接 404 / 400 —— 功能静默失效，跑构建也看不出来。
  * 这类缺口只能在「调用方」和「实现方」之间做一次文本级对账才挡得住。
  */
-const { readFileSync } = require('node:fs');
+const { readdirSync, readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const assert = require('node:assert/strict');
 
 const root = join(__dirname, '..', '..');
+const injectorDir = join(root, 'shared', 'backend', 'src', 'injector');
+const injectorFiles = readdirSync(injectorDir)
+  .filter(name => name.endsWith('.rs'))
+  .sort()
+  .map(name => join('shared', 'backend', 'src', 'injector', name));
 const hostSource =
   readFileSync(join(root, 'shared', 'backend', 'src', 'local_gallery_host.rs'), 'utf8') +
   '\n' +
@@ -35,7 +40,7 @@ const callers = [
   'shared/frontend/desktop_assistant.js',
   'shared/frontend/assistant_dashboard.js',
   'shared/frontend/desktop_context_menu.js',
-  'shared/backend/src/injector.rs',
+  ...injectorFiles,
 ];
 
 const WINDOWS_ONLY_ROUTES = new Set([

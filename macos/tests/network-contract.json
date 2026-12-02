@@ -1,12 +1,12 @@
 {
   "schemaVersion": 2,
-  "application": "WuwaTappo-cn 1.0.5",
+  "application": "WuwaTappo-cn 1.0.6",
   "region": "CN",
   "source": {
-    "main": "index-BelNnexT.js",
-    "room": "index-BGIVWra7.js",
-    "login": "useLogin-Czal3z48.js",
-    "loginView": "login-D7Mrat3T.js"
+    "main": "index-xsA2MGQ8.js",
+    "room": "index-BIjyJvO4.js",
+    "login": "useLogin-C3_W3LAq.js",
+    "loginView": "login-BrmTnfVB.js"
   },
   "http": {
     "baseUrl": "https://api-mc-wuwatappo.kurogames-global.com",
@@ -127,6 +127,16 @@
         "method": "POST",
         "path": "/api/frontend/presets",
         "parameters": [
+          "character_asset_id",
+          "accessory_asset_id",
+          "emote_asset_ids"
+        ]
+      },
+      {
+        "method": "PUT",
+        "path": "/api/frontend/presets",
+        "parameters": [
+          "preset_id",
           "character_asset_id",
           "accessory_asset_id",
           "emote_asset_ids"

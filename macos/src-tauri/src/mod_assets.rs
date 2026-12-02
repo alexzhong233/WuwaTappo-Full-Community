@@ -14,6 +14,7 @@
 //! - 只服务校验过的相对键，拒绝 `..`、反斜杠、盘符、编码穿越；
 //! - 规范化后的真实路径必须仍在对应根目录内（挡住符号链接逃逸）。
 
+use serde_json::{json, Value};
 use std::{
     fs,
     net::TcpListener as StdListener,
@@ -25,6 +26,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
+use wuwatappo_assistant_core::{obs_widget, service::FullAtlasService};
 
 const MAX_REQUEST: usize = 2048;
 const MAX_FILE: u64 = 32 * 1024 * 1024;
@@ -38,14 +40,86 @@ impl ModAssetHost {
     pub fn base(&self) -> &str {
         &self.base
     }
+
+    pub fn obs_widget_info(&self, theme: &str) -> Value {
+        let theme = obs_widget::normalize_theme(Some(theme));
+        if self.base.is_empty() {
+            return json!({
+                "url": "",
+                "data_url": "",
+                "theme": theme,
+                "width": 420,
+                "height": 140,
+            });
+        }
+        json!({
+            "url": format!("{}obs-widget?theme={theme}", self.base),
+            "data_url": format!("{}obs-widget/data", self.base),
+            "theme": theme,
+            "width": 420,
+            "height": 140,
+        })
+    }
 }
 
 struct Inner {
     root: PathBuf,
     token: String,
+    service: Option<Arc<FullAtlasService>>,
+}
+
+fn query_param<'a>(target: &'a str, key: &str) -> Option<&'a str> {
+    let (_, query) = target.split_once('?')?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v.split('#').next().unwrap_or(v));
+            }
+        }
+    }
+    None
 }
 
 impl Inner {
+    fn handle_obs(&self, target: &str) -> Option<(&'static str, &'static str, Vec<u8>)> {
+        let path = target
+            .split(|value| value == '?' || value == '#')
+            .next()
+            .unwrap_or_default();
+        let decoded = percent_decode(path);
+        let key = decoded.strip_prefix(&format!("/{}/", self.token))?;
+        if key == "obs-widget" {
+            let theme = obs_widget::normalize_theme(query_param(target, "theme"));
+            let data_url = format!("/{}/obs-widget/data", self.token);
+            let html = obs_widget::render_widget_html(&data_url, theme);
+            return Some(("200 OK", "text/html; charset=utf-8", html.into_bytes()));
+        }
+        if key == "obs-widget/data" {
+            let payload = match self
+                .service
+                .as_ref()
+                .map(|svc| svc.assistant("state", &json!({}), true))
+            {
+                Some(Ok(snap)) => {
+                    let data = obs_widget::widget_data(&snap);
+                    return Some((
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        serde_json::to_vec(&data).unwrap_or_else(|_| b"{}".to_vec()),
+                    ));
+                }
+                Some(Err(err)) => json!({"error": err.message}),
+                None => json!({"error": "assistant service unavailable"}),
+            };
+            return Some((
+                "503 Service Unavailable",
+                "application/json; charset=utf-8",
+                serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec()),
+            ));
+        }
+        None
+    }
+
     async fn serve(&self, mut stream: TcpStream) {
         let mut buffer = [0u8; MAX_REQUEST];
         let read = match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buffer)).await
@@ -60,6 +134,9 @@ impl Inner {
         let target = request.next().unwrap_or_default();
         if method != "GET" && method != "HEAD" {
             return respond(&mut stream, "405 Method Not Allowed", "text/plain", b"", false, false).await;
+        }
+        if let Some((status, content_type, body)) = self.handle_obs(target) {
+            return respond(&mut stream, status, content_type, &body, method == "HEAD", false).await;
         }
         let Some((file, cache_immutable)) = self.lookup(target) else {
             return respond(
@@ -187,8 +264,8 @@ fn percent_decode(value: &str) -> String {
 }
 
 /// 启动取图服务；起不来只降级（`base` 为空，前端退回旧路径），不影响应用启动。
-pub fn start(root: PathBuf) -> ModAssetHost {
-    match bind(root) {
+pub fn start(root: PathBuf, service: Arc<FullAtlasService>) -> ModAssetHost {
+    match bind(root, service) {
         Ok(host) => host,
         Err(error) => {
             eprintln!("Mod 图片服务未启动：{error}");
@@ -199,7 +276,7 @@ pub fn start(root: PathBuf) -> ModAssetHost {
     }
 }
 
-fn bind(root: PathBuf) -> Result<ModAssetHost, String> {
+fn bind(root: PathBuf, service: Arc<FullAtlasService>) -> Result<ModAssetHost, String> {
     let listener = StdListener::bind(("127.0.0.1", 0))
         .map_err(|error| format!("本机图片服务启动失败：{error}"))?;
     let port = listener
@@ -213,6 +290,7 @@ fn bind(root: PathBuf) -> Result<ModAssetHost, String> {
     let inner = Arc::new(Inner {
         root,
         token: token.clone(),
+        service: Some(service),
     });
     tauri::async_runtime::spawn(async move {
         let Ok(listener) = TcpListener::from_std(listener) else {
@@ -299,6 +377,7 @@ mod tests {
         let inner = Inner {
             root: base.clone(),
             token: "abc123".into(),
+            service: None,
         };
         assert_eq!(
             inner.lookup("/abc123/custom-assets/mod-1/%E5%9B%BE.png").unwrap(),
@@ -326,5 +405,48 @@ mod tests {
             asset_mime_type(Path::new("a.json")),
             "application/octet-stream"
         );
+    }
+
+    #[test]
+    fn obs_widget_routes_require_token_and_serve_html_and_json() {
+        let base = root();
+        fs::create_dir_all(&base).unwrap();
+        let svc = Arc::new(
+            FullAtlasService::new(wuwatappo_assistant_core::service::ServiceConfig {
+                root: base.clone(),
+                persistence: wuwatappo_assistant_core::service::PersistenceMode::CombinedFile(
+                    "fullatlas.json".into(),
+                ),
+                region_id: "cn".into(),
+                region_code: "CN".into(),
+                community_version: "1.4.2".into(),
+                client_version: "1.0.6".into(),
+                expected_asset_count: None,
+                on_sync_complete: None,
+            })
+            .unwrap(),
+        );
+        let inner = Inner {
+            root: base.clone(),
+            token: "tok99".into(),
+            service: Some(svc),
+        };
+        assert!(inner.handle_obs("/wrong/obs-widget").is_none());
+        let (status_html, mime_html, body_html) = inner
+            .handle_obs("/tok99/obs-widget?theme=minimal")
+            .unwrap();
+        assert_eq!(status_html, "200 OK");
+        assert_eq!(mime_html, "text/html; charset=utf-8");
+        let html_str = String::from_utf8(body_html).unwrap();
+        assert!(html_str.contains("theme-minimal"));
+        assert!(html_str.contains("/tok99/obs-widget/data"));
+
+        let (status_json, mime_json, body_json) =
+            inner.handle_obs("/tok99/obs-widget/data").unwrap();
+        assert_eq!(status_json, "200 OK");
+        assert_eq!(mime_json, "application/json; charset=utf-8");
+        let parsed: Value = serde_json::from_slice(&body_json).unwrap();
+        assert_eq!(parsed["clicks"], 0);
+        let _ = fs::remove_dir_all(&base);
     }
 }

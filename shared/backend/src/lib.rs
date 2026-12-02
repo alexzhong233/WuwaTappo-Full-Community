@@ -14,6 +14,7 @@ pub mod custom_resources;
 pub mod demo_packs;
 pub mod injector;
 pub mod lnk;
+pub mod obs_widget;
 pub mod pe_repack;
 pub mod regions;
 pub mod release_installer;
@@ -179,6 +180,50 @@ pub struct AssistantCore {
     quit_requested: bool,
     flush_generation: u64,
     flush_done: u64,
+    current_apm: u32,
+    active_character: String,
+    last_active_minute: u64,
+}
+
+fn daily_rank(clicks: u64) -> &'static str {
+    if clicks >= 50_000 {
+        "鸣式级敲击手"
+    } else if clicks >= 10_000 {
+        "声骸狂热粉"
+    } else if clicks >= 3_000 {
+        "摸鱼大师"
+    } else if clicks >= 500 {
+        "漂泊摸鱼人"
+    } else {
+        "初来乍到"
+    }
+}
+
+fn today_metric_mut<'a>(state: &'a mut Value, today: &str, cutoff: &str) -> Option<&'a mut Map<String, Value>> {
+    if !state.get("daily_metrics").is_some_and(Value::is_object) {
+        state["daily_metrics"] = json!({});
+    }
+    let metrics = state.get_mut("daily_metrics")?.as_object_mut()?;
+    metrics.retain(|date, _| date.as_str() >= cutoff);
+    let entry = metrics.entry(today.to_string()).or_insert_with(|| {
+        json!({
+            "peak_apm": 0,
+            "chests": 0,
+            "emote_counts": {},
+            "active_minutes": 0,
+            "last_character": ""
+        })
+    });
+    if !entry.is_object() {
+        *entry = json!({
+            "peak_apm": 0,
+            "chests": 0,
+            "emote_counts": {},
+            "active_minutes": 0,
+            "last_character": ""
+        });
+    }
+    entry.as_object_mut()
 }
 
 impl AssistantCore {
@@ -190,6 +235,7 @@ impl AssistantCore {
             "confirmed": 0,
             "baselines": {},
             "days": {"normal": {}},
+            "daily_metrics": {},
             "rooms": [],
             "deleted_rooms": [],
             "monitor": null,
@@ -233,6 +279,9 @@ impl AssistantCore {
             object
                 .entry("days")
                 .or_insert_with(|| json!({"normal": {}}));
+            object
+                .entry("daily_metrics")
+                .or_insert_with(|| json!({}));
             object.entry("baselines").or_insert_with(|| json!({}));
             object.entry("deleted_rooms").or_insert_with(|| json!([]));
         }
@@ -244,6 +293,9 @@ impl AssistantCore {
             quit_requested: false,
             flush_generation: 0,
             flush_done: 0,
+            current_apm: 0,
+            active_character: String::new(),
+            last_active_minute: 0,
         }
     }
 
@@ -283,9 +335,77 @@ impl AssistantCore {
                     json!({"date": date, "count": count})
                 })
                 .collect();
+            let today_str = today.to_string();
+            let today_clicks = days
+                .and_then(|v| v.get(&today_str))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let metric = self
+                .state
+                .get("daily_metrics")
+                .and_then(|m| m.get(&today_str))
+                .and_then(Value::as_object);
+            let peak_apm = metric
+                .and_then(|m| m.get("peak_apm"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .max(self.current_apm as u64);
+            let chests = metric
+                .and_then(|m| m.get("chests"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let active_minutes = metric
+                .and_then(|m| m.get("active_minutes"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let persisted_char = metric
+                .and_then(|m| m.get("last_character"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let active_character = if self.active_character.is_empty() {
+                persisted_char.to_string()
+            } else {
+                self.active_character.clone()
+            };
+            let mut emotes: Vec<(String, u64)> = metric
+                .and_then(|m| m.get("emote_counts"))
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter_map(|(name, count)| {
+                    count
+                        .as_u64()
+                        .filter(|c| *c > 0)
+                        .map(|c| (name.clone(), c))
+                })
+                .collect();
+            emotes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            emotes.truncate(5);
+            let top_emotes: Vec<Value> = emotes
+                .into_iter()
+                .map(|(name, count)| json!({"name": name, "count": count}))
+                .collect();
             object.remove("days");
+            object.remove("daily_metrics");
             object.insert("weekly".into(), json!({"normal": weekly, "local": weekly}));
             object.insert("runtime".into(), self.runtime.clone());
+            object.insert("current_apm".into(), json!(self.current_apm));
+            object.insert("active_character".into(), json!(active_character));
+            object.insert(
+                "daily_report".into(),
+                json!({
+                    "date": today_str,
+                    "clicks": today_clicks,
+                    "normal_clicks": today_clicks,
+                    "apm": self.current_apm,
+                    "peak_apm": peak_apm,
+                    "chests": chests,
+                    "active_minutes": active_minutes,
+                    "active_character": active_character,
+                    "top_emotes": top_emotes,
+                    "rank": daily_rank(today_clicks),
+                }),
+            );
             object.insert("flush_generation".into(), json!(self.flush_generation));
             object.insert("flush_done".into(), json!(self.flush_done));
             object.insert("update_required".into(), json!(update_required));
@@ -390,6 +510,70 @@ impl AssistantCore {
                     self.runtime["emote"] = emote.clone();
                 }
                 self.runtime["balance_paused"] = json!(balance_paused);
+                let apm_opt = body
+                    .get("apm")
+                    .and_then(Value::as_u64)
+                    .map(|v| v.min(10_000) as u32);
+                let active_char_opt = body
+                    .get("active_character")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().chars().take(64).collect::<String>())
+                    .filter(|s| !s.is_empty());
+                let emote_deltas_opt = body.get("emote_deltas").and_then(Value::as_object);
+                if let Some(apm) = apm_opt {
+                    self.current_apm = apm;
+                }
+                if let Some(ch) = active_char_opt.as_ref() {
+                    self.active_character = ch.clone();
+                }
+                let had_activity = sent > 0
+                    || confirmed > 0
+                    || apm_opt.is_some_and(|v| v > 0)
+                    || emote_deltas_opt.is_some_and(|m| !m.is_empty());
+                if apm_opt.is_some() || active_char_opt.is_some() || emote_deltas_opt.is_some() || had_activity {
+                    let today_str = now_day(now).to_string();
+                    let cutoff_str = (now_day(now) - Duration::days(30)).to_string();
+                    let now_minute = (now.max(0.0) as u64) / 60;
+                    let minute_inc = if had_activity && now_minute != self.last_active_minute {
+                        self.last_active_minute = now_minute;
+                        1u64
+                    } else {
+                        0u64
+                    };
+                    if let Some(metric) = today_metric_mut(&mut self.state, &today_str, &cutoff_str) {
+                        if let Some(apm) = apm_opt {
+                            let prev_peak = metric.get("peak_apm").and_then(Value::as_u64).unwrap_or(0);
+                            if (apm as u64) > prev_peak {
+                                metric.insert("peak_apm".into(), json!(apm));
+                            }
+                        }
+                        if let Some(ch) = active_char_opt {
+                            metric.insert("last_character".into(), json!(ch));
+                        }
+                        if minute_inc > 0 {
+                            let prev_min = metric.get("active_minutes").and_then(Value::as_u64).unwrap_or(0);
+                            metric.insert("active_minutes".into(), json!(prev_min.saturating_add(minute_inc)));
+                        }
+                        if let Some(deltas) = emote_deltas_opt {
+                            if !metric.get("emote_counts").is_some_and(Value::is_object) {
+                                metric.insert("emote_counts".into(), json!({}));
+                            }
+                            if let Some(counts) = metric.get_mut("emote_counts").and_then(Value::as_object_mut) {
+                                for (raw_name, raw_count) in deltas {
+                                    let name: String = raw_name.trim().chars().take(48).collect();
+                                    let delta = raw_count.as_u64().unwrap_or(0).min(1_000);
+                                    if name.is_empty() || delta == 0 {
+                                        continue;
+                                    }
+                                    if counts.contains_key(&name) || counts.len() < 32 {
+                                        let prev = counts.get(&name).and_then(Value::as_u64).unwrap_or(0);
+                                        counts.insert(name, json!(prev.saturating_add(delta)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if action == "tick" {
                     let allowed = !update_required
                         && settings["enabled"] == true
@@ -465,6 +649,12 @@ impl AssistantCore {
                     rewards.truncate(1000);
                     self.state["session_chests"] =
                         json!(self.state["session_chests"].as_u64().unwrap_or(0) + 1);
+                    let today_str = now_day(now).to_string();
+                    let cutoff_str = (now_day(now) - Duration::days(30)).to_string();
+                    if let Some(metric) = today_metric_mut(&mut self.state, &today_str, &cutoff_str) {
+                        let prev = metric.get("chests").and_then(Value::as_u64).unwrap_or(0);
+                        metric.insert("chests".into(), json!(prev.saturating_add(1)));
+                    }
                 }
             }
             "room" => {
@@ -492,7 +682,25 @@ impl AssistantCore {
                 let rooms = self.state["rooms"].as_array_mut().ok_or("房间状态损坏")?;
                 let old = rooms.iter().find(|r| r["code"] == code).cloned();
                 rooms.retain(|r| r["code"] != code);
-                rooms.push(json!({"code":code,"host":body.get("host").and_then(Value::as_str).unwrap_or("").chars().take(100).collect::<String>(),"favorite":old.as_ref().map(|r| r["favorite"]==true).unwrap_or(false),"visited":if new_visit || old.is_none(){now as u64}else{old.unwrap()["visited"].as_u64().unwrap_or(now as u64)}}));
+                let prev_note = old
+                    .as_ref()
+                    .and_then(|r| r.get("note"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let prev_favorite = old.as_ref().map(|r| r["favorite"] == true).unwrap_or(false);
+                let visited = if new_visit || old.is_none() {
+                    now as u64
+                } else {
+                    old.as_ref().and_then(|r| r["visited"].as_u64()).unwrap_or(now as u64)
+                };
+                rooms.push(json!({
+                    "code": code,
+                    "host": body.get("host").and_then(Value::as_str).unwrap_or("").chars().take(100).collect::<String>(),
+                    "favorite": prev_favorite,
+                    "note": prev_note,
+                    "visited": visited,
+                }));
                 rooms.sort_by_key(|r| {
                     (
                         r["favorite"] != true,
@@ -500,6 +708,24 @@ impl AssistantCore {
                     )
                 });
                 rooms.truncate(100);
+            }
+            "room-note" => {
+                let code = room_code(body.get("code")).ok_or("房间号无效")?.to_string();
+                let note: String = body
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .replace(['\r', '\n'], " ")
+                    .trim()
+                    .chars()
+                    .take(60)
+                    .collect();
+                let rooms = self.state["rooms"].as_array_mut().ok_or("未找到该房间记录")?;
+                let room = rooms
+                    .iter_mut()
+                    .find(|r| r.get("code").and_then(Value::as_str) == Some(&code))
+                    .ok_or("未找到该房间记录")?;
+                room["note"] = json!(note);
             }
             "delete-room" => {
                 let code = room_code(body.get("code")).ok_or("房间号无效")?.to_string();
@@ -1300,5 +1526,89 @@ mod tests {
         assert_eq!(core.state["rooms"].as_array().unwrap().len(), 0);
         assert_eq!(core.state["deleted_rooms"][0], "123456");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn room_note_persists_across_revisit_and_daily_report_aggregates_metrics() {
+        let mut core = AssistantCore::new(None);
+        core.handle(
+            "room",
+            &json!({"code":"654321","host":"hostA","new_visit":true}),
+            1_700_000_000.0,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        core.handle(
+            "room-note",
+            &json!({"code":"654321","note":"周末联机固定车\n补充"}),
+            1_700_000_010.0,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        let after_revisit = core
+            .handle(
+                "room",
+                &json!({"code":"654321","host":"hostB","new_visit":true}),
+                1_700_000_020.0,
+                true,
+                true,
+                false,
+            )
+            .unwrap();
+        assert_eq!(after_revisit["rooms"][0]["note"], "周末联机固定车 补充");
+        assert_eq!(after_revisit["rooms"][0]["host"], "hostB");
+
+        core.handle(
+            "observe",
+            &json!({
+                "account":"u1",
+                "total":100,
+                "apm":180,
+                "active_character":"椿",
+                "emote_deltas":{"比心":2,"开心":1}
+            }),
+            1_700_000_060.0,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        core.handle(
+            "observe",
+            &json!({
+                "account":"u1",
+                "total":700,
+                "apm":120,
+                "emote_deltas":{"比心":3}
+            }),
+            1_700_000_120.0,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        let snap = core
+            .handle(
+                "reward",
+                &json!({"reward":{"id":"r-1","side":"left","confirmed":true,"asset_name":"skin","cost":100}}),
+                1_700_000_130.0,
+                true,
+                true,
+                false,
+            )
+            .unwrap();
+        assert_eq!(snap["current_apm"], 120);
+        assert_eq!(snap["active_character"], "椿");
+        assert_eq!(snap["daily_report"]["peak_apm"], 180);
+        assert_eq!(snap["daily_report"]["clicks"], 600);
+        assert_eq!(snap["daily_report"]["chests"], 1);
+        assert_eq!(snap["daily_report"]["active_minutes"], 2);
+        assert_eq!(snap["daily_report"]["rank"], "漂泊摸鱼人");
+        assert_eq!(snap["daily_report"]["top_emotes"][0]["name"], "比心");
+        assert_eq!(snap["daily_report"]["top_emotes"][0]["count"], 5);
     }
 }

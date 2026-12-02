@@ -90,8 +90,13 @@ test('official gamepad consumer counts once, keeps feedback and respects both in
   const expression = callback.body.body[0].expression;
   assert.equal(expression.operator, '||');
   assert.equal(expression.left.operator, '||');
-  const [count, feedback] = expression.right.expressions;
+  const [count, feedback, ...extraCalls] = expression.right.expressions;
   assert.equal(count.callee.property.name, 'incrementLocalClickCount');
+  for (const call of extraCalls) {
+    assert.equal(call.type, 'CallExpression');
+    assert.equal(call.callee.type, 'Identifier');
+    assert.equal(call.arguments.length, 0);
+  }
   for (const [firstGuard, secondGuard, expected] of [[false, false, 1], [true, false, 0], [false, true, 0], [true, true, 0]]) {
     let counts = 0, claps = 0;
     const handler = vm.runInNewContext(source, {
@@ -100,6 +105,7 @@ test('official gamepad consumer counts once, keeps feedback and respects both in
       [expression.left.right.name]: secondGuard,
       [count.callee.object.name]: { incrementLocalClickCount() { counts += 1; } },
       [feedback.callee.name]: () => { claps += 1; },
+      ...Object.fromEntries(extraCalls.map(call => [call.callee.name, () => {}])),
     });
     handler();
     assert.equal(counts, expected);
@@ -122,6 +128,8 @@ test('settings and monitor events preserve their object payload envelopes', () =
   assert.equal(find('cat-settings-pet-scale-drag').properties.active.type, 'boolean');
   assert.equal(find('cat-settings-opacity').properties.opacityPercent.type, 'number');
   assert.equal(find('cat-settings-pet-scale').properties.petScale.type, 'number');
+  assert.equal(find('cat-settings-random-emote-probability').properties.percent.type, 'number');
+  assert.equal(find('cat-settings-random-outfit').properties.randomCharacter.type, 'boolean');
   assert.equal(find('cat-main-monitor-switch-layout-request').properties.targetWidth.type, 'number');
   assert.equal(contract.bootContract.routes.toast, '/toast');
 });
