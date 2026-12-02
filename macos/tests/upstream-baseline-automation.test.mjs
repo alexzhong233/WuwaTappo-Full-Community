@@ -6,7 +6,8 @@ import {
   assertConsistent, nextPrerelease, readSources, readVersions, rewriteSources,
   versionFiles,
 } from '../../scripts/bump-version.mjs';
-import { detectOutputs } from '../../scripts/upstream-detect.mjs';
+import { getRegionProfile } from '../../scripts/regions.mjs';
+import { detectOutputs, detectUpstream } from '../../scripts/upstream-detect.mjs';
 
 const repoRoot = path.resolve(import.meta.dirname, '../..');
 
@@ -79,6 +80,92 @@ test('官方版本探测只在任一区域变化时请求编译', () => {
   assert.equal(cnOnly.global_changed, 'false');
   assert.equal(cnOnly.cn_version, '1.0.5');
   assert.equal(cnOnly.global_version, '1.0.4');
+});
+
+test('定时探测遇到国服瞬时超时时降级跳过，不阻断国际服也不误报', async () => {
+  const cnProfile = getRegionProfile('cn');
+  const globalProfile = getRegionProfile('global');
+  const globalLock = JSON.parse(readFileSync(path.join(repoRoot, globalProfile.macLock), 'utf8'));
+  const warnings = [];
+  const nextVersion = '9.9.9';
+  const manifestUrl = `${globalProfile.assetsOrigin}/app/json-host/WuwaTappo-global_${nextVersion}.json`;
+  const installerUrl = `${globalProfile.assetsOrigin}/app/pkg/WuwaTappo-${globalProfile.id}_${nextVersion}_x64-setup.exe`;
+
+  const fetcher = async url => {
+    if (String(url).startsWith(cnProfile.configUrl) || String(url).includes(cnProfile.assetsOrigin)) {
+      throw new TypeError('fetch failed', {
+        cause: Object.assign(new Error('connect timed out'), { code: 'UND_ERR_CONNECT_TIMEOUT' }),
+      });
+    }
+    if (url === globalProfile.configUrl) {
+      return { ok: true, json: async () => ({ code: 0, data: { assets_host: globalProfile.assetsOrigin } }) };
+    }
+    if (url === `${globalProfile.assetsOrigin}/app/json-host/${globalProfile.updaterHostFile}`) {
+      return { ok: true, json: async () => ({ url: manifestUrl }) };
+    }
+    if (url === manifestUrl) {
+      return {
+        ok: true,
+        json: async () => ({
+          version: nextVersion,
+          platforms: { 'windows-x86_64': { url: installerUrl, signature: 'sig-next' } },
+        }),
+      };
+    }
+    throw new Error(`unexpected URL: ${url}`);
+  };
+
+  const results = await detectUpstream({
+    regions: ['cn', 'global'],
+    projectRoot: path.join(repoRoot, 'macos'),
+    fetcher,
+    allowTransientSkip: true,
+    attempts: 2,
+    sleep: async () => {},
+    warn: message => warnings.push(message),
+  });
+  assert.equal(results[0].regionId, 'cn');
+  assert.equal(results[0].changed, false);
+  assert.equal(results[0].skipped, true);
+  assert.equal(results[1].regionId, 'global');
+  assert.equal(results[1].changed, true);
+  assert.equal(results[1].latestVersion, nextVersion);
+  assert.notEqual(globalLock.version, nextVersion);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /^::warning::\[CN\]/);
+
+  const outputs = detectOutputs(results);
+  assert.deepEqual(outputs, {
+    need_update: 'true',
+    cn_changed: 'false',
+    cn_version: '',
+    global_changed: 'true',
+    global_version: nextVersion,
+  });
+
+  await assert.rejects(
+    detectUpstream({
+      regions: ['cn'],
+      projectRoot: path.join(repoRoot, 'macos'),
+      fetcher,
+      allowTransientSkip: false,
+      attempts: 1,
+      sleep: async () => {},
+    }),
+    /UND_ERR_CONNECT_TIMEOUT/,
+  );
+
+  await assert.rejects(
+    detectUpstream({
+      regions: ['cn'],
+      projectRoot: path.join(repoRoot, 'macos'),
+      fetcher: async () => ({ ok: false, status: 404, body: { cancel: async () => {} } }),
+      allowTransientSkip: true,
+      attempts: 1,
+      sleep: async () => {},
+    }),
+    /HTTP 404/,
+  );
 });
 
 test('canonical lock 同时包含官方安装包与 Windows 主程序指纹', () => {

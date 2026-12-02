@@ -188,8 +188,39 @@ function errorDetails(error) {
   return details;
 }
 
-export async function fetchOfficial(url, { fetcher = fetch, read = response => response.json(), stage, timeout = 30_000, sleep = delay } = {}) {
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
+export function isTransientOfficialError(error) {
+  const causes = errorDetails(error);
+  if (causes.some(cause => (cause.status >= 400 && cause.status < 500 && !retryableStatuses.has(cause.status)) || /CERT|^ERR_TLS_|^UNABLE_TO_VERIFY_LEAF_SIGNATURE$/.test(cause.code || ''))) {
+    return false;
+  }
+  return causes.some(cause => retryableStatuses.has(cause.status) || retryableCodes.has(cause.code) || cause.name === 'TimeoutError');
+}
+
+function curlJsonFallback(url, { timeout = 30_000 } = {}) {
+  const connectTimeout = String(Math.max(10, Math.min(20, Math.ceil(timeout / 2000))));
+  const maxTime = String(Math.max(15, Math.ceil(timeout / 1000)));
+  const result = spawnSync('curl', [
+    '--fail',
+    '--silent',
+    '--show-error',
+    '--proto', '=https',
+    '--max-redirs', '0',
+    '--connect-timeout', connectTimeout,
+    '--max-time', maxTime,
+    url,
+  ], { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 });
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    throw new Error(String(result.stderr || `curl exit ${result.status}`).trim());
+  }
+  return JSON.parse(result.stdout);
+}
+
+export async function fetchOfficial(url, { fetcher = fetch, read = response => response.json(), stage, timeout = 30_000, sleep = delay, attempts = 3, backoffMs = 250, allowCurlFallback = false } = {}) {
+  let lastError;
+  let lastAttempt = 0;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    lastAttempt = attempt;
     try {
       const response = await fetcher(url, { redirect: 'error', signal: AbortSignal.timeout(timeout) });
       if (!response.ok) {
@@ -200,26 +231,42 @@ export async function fetchOfficial(url, { fetcher = fetch, read = response => r
       }
       return await read(response);
     } catch (error) {
-      const causes = errorDetails(error);
-      const transient = retryableStatuses.has(error.status) || causes.some(cause => retryableCodes.has(cause.code) || cause.name === 'TimeoutError');
-      if (transient && attempt < 3) {
-        await sleep(250 * 2 ** (attempt - 1));
+      lastError = error;
+      const transient = isTransientOfficialError(error);
+      if (transient && attempt < attempts) {
+        await sleep(backoffMs * 2 ** (attempt - 1));
         continue;
       }
-      const reason = causes.map(cause => `${cause.message}${cause.code ? ` (${cause.code})` : ''}`).join(' → ') || String(error);
-      throw new Error(`${stage || '读取官方资源'}失败：${url}；第 ${attempt} 次请求：${reason}`, { cause: error });
+      break;
     }
   }
+  if (allowCurlFallback && fetcher === fetch && isTransientOfficialError(lastError)) {
+    try {
+      return curlJsonFallback(url, { timeout });
+    } catch {
+      // Preserve the primary fetch error so diagnostics match the official request failure contract.
+    }
+  }
+  const causes = errorDetails(lastError);
+  const reason = causes.map(cause => `${cause.message}${cause.code ? ` (${cause.code})` : ''}`).join(' → ') || String(lastError);
+  throw new Error(`${stage || '读取官方资源'}失败：${url}；第 ${lastAttempt} 次请求：${reason}`, { cause: lastError });
 }
 
-export async function discoverUpstream(fetcher = fetch, profile = cn) {
-  const config = await fetchOfficial(profile.configUrl, { fetcher, stage: `${profile.region} 活动配置` });
+export async function discoverUpstream(fetcher = fetch, profile = cn, options = {}) {
+  const req = {
+    fetcher,
+    attempts: options.attempts ?? 3,
+    backoffMs: options.backoffMs ?? 250,
+    allowCurlFallback: options.allowCurlFallback ?? false,
+    ...(options.sleep ? { sleep: options.sleep } : {}),
+  };
+  const config = await fetchOfficial(profile.configUrl, { ...req, stage: `${profile.region} 活动配置` });
   if (config.code !== 0 || typeof config.data?.assets_host !== 'string') throw new Error(`${profile.region} 活动配置无效。`);
   const host = officialAssetUrl(config.data.assets_host, profile);
   if (new URL(host).pathname !== '/') throw new Error(`${profile.region} 资源根地址无效。`);
-  const pointer = await fetchOfficial(new URL(`/app/json-host/${profile.updaterHostFile}`, host).href, { fetcher, stage: `${profile.region} 版本指针` });
+  const pointer = await fetchOfficial(new URL(`/app/json-host/${profile.updaterHostFile}`, host).href, { ...req, stage: `${profile.region} 版本指针` });
   const manifestUrl = officialAssetUrl(pointer.url, profile);
-  return parseManifest(await fetchOfficial(manifestUrl, { fetcher, stage: `${profile.region} 版本清单` }), manifestUrl, profile);
+  return parseManifest(await fetchOfficial(manifestUrl, { ...req, stage: `${profile.region} 版本清单` }), manifestUrl, profile);
 }
 
 async function exists(filename) {

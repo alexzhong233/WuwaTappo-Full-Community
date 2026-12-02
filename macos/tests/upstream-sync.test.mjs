@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { assetsOrigin, compareUpstream, configUrl, discoverUpstream, fetchOfficial, officialAssetUrl, parseManifest, parseOptions, sanitizeWindowsPowerShellEnv, syncUpstream, validateLock, verifyInstaller, windowsOfficialCache } from '../../scripts/sync-upstream.mjs';
+import { assetsOrigin, compareUpstream, configUrl, discoverUpstream, fetchOfficial, isTransientOfficialError, officialAssetUrl, parseManifest, parseOptions, sanitizeWindowsPowerShellEnv, syncUpstream, validateLock, verifyInstaller, windowsOfficialCache } from '../../scripts/sync-upstream.mjs';
 import { parseOptions as parseWinFetchOptions } from '../../scripts/fetch-official-win.mjs';
 import { getRegionProfile } from '../scripts/regions.mjs';
 
@@ -268,4 +268,27 @@ test('Windows official cache metadata and CLI parser stay region-aware and confl
   assert.equal(Object.hasOwn(sanitized, 'psmodulepath'), false);
   assert.equal(sanitized.PATH, 'C:\\Windows');
   assert.equal(sanitized.WUWA_SIGN_TARGET, 'setup.exe');
+});
+
+test('isTransientOfficialError classifies network timeouts vs permanent failures and fetchOfficial honors custom retry schedule', async () => {
+  assert.equal(isTransientOfficialError(new TypeError('fetch failed', { cause: Object.assign(new Error('timeout'), { code: 'UND_ERR_CONNECT_TIMEOUT' }) })), true);
+  assert.equal(isTransientOfficialError(Object.assign(new Error('HTTP 503'), { status: 503 })), true);
+  assert.equal(isTransientOfficialError(Object.assign(new Error('HTTP 404'), { status: 404 })), false);
+  assert.equal(isTransientOfficialError(new TypeError('fetch failed', { cause: Object.assign(new Error('bad cert'), { code: 'CERT_HAS_EXPIRED' }) })), false);
+  assert.equal(isTransientOfficialError(new SyntaxError('unexpected token')), false);
+
+  const sleeps = [];
+  let count = 0;
+  const result = await fetchOfficial(configUrl, {
+    attempts: 4,
+    backoffMs: 500,
+    sleep: async ms => sleeps.push(ms),
+    fetcher: async () => {
+      if (++count < 4) throw new TypeError('fetch failed', { cause: Object.assign(new Error('timed out'), { code: 'UND_ERR_CONNECT_TIMEOUT' }) });
+      return { ok: true, json: async () => ({ code: 0 }) };
+    },
+  });
+  assert.deepEqual(result, { code: 0 });
+  assert.equal(count, 4);
+  assert.deepEqual(sleeps, [500, 1000, 2000]);
 });

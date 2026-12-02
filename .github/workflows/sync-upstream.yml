@@ -55,6 +55,7 @@ jobs:
         id: check
         env:
           TARGET: ${{ github.event.inputs.region || 'both' }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: node scripts/upstream-detect.mjs
 
   lock:
@@ -195,7 +196,9 @@ jobs:
   report:
     name: 上报需要改适配
     needs: [detect, lock, build-macos, build-windows, publish]
-    if: failure()
+    # 仅在成功探测到新基线、后续锁更新/编译/发布阶段失败时才开适配失败单；
+    # 第一步 detect 失败说明连官方清单都没拿到，没有可适配的新基线，不能刷“官方基线 未知”误报。
+    if: failure() && needs.detect.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

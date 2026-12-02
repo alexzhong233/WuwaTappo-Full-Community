@@ -179,7 +179,7 @@ test('sync workflow publishes only when every stage is green and otherwise leave
   assert.match(workflow, /needs\.build-windows\.result == 'success'/);
   assert.ok(workflow.includes('node scripts/upstream-release.mjs publish'));
   assert.ok(workflow.includes('node scripts/upstream-release.mjs report'));
-  assert.match(workflow, /上报需要改适配\n\s+needs:[\s\S]{0,200}?if: failure\(\)/);
+  assert.match(workflow, /上报需要改适配\n\s+needs:[\s\S]{0,300}?if: failure\(\) && needs\.detect\.result == 'success'/);
   // 失败时也要把分支推上去，否则没有地方可以改适配。
   assert.match(workflow, /Preserve partial baseline work when a step fails\n\s+if: failure\(\)/);
   // 只有镜像上传允许吞错：它影响的是"下次 CDN 抖动时的退路"，不是本次发版的必要条件。
