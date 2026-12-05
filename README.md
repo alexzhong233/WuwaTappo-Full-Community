@@ -144,7 +144,7 @@ Windows 发行包还会根据是否带有完整 `tools/` 适配脚本决定是�
 
 ## 从源码构建
 
-需要 Xcode Command Line Tools、Node.js 24、[rustup](https://rustup.rs/) 和 7-Zip。Rust 版本固定在 `macos/rust-toolchain.toml`（1.97.1），构建链使用 Node 与 Rust，不依赖 Python。
+需要 Xcode Command Line Tools、Node.js 24、[rustup](https://rustup.rs/) 和 7-Zip。Rust 工具链配置在 `macos/rust-toolchain.toml`（stable），构建链使用 Node 与 Rust，不依赖 Python。
 
 ```bash
 xcode-select --install
@@ -153,8 +153,8 @@ brew install node@24 sevenzip
 brew install rustup
 echo 'export PATH="$(brew --prefix rustup)/bin:$PATH"' >> ~/.zshrc
 export PATH="$(brew --prefix rustup)/bin:$PATH"
-rustup toolchain install 1.97.1 --profile minimal
-rustup default 1.97.1
+rustup toolchain install stable --profile minimal
+rustup default stable
 
 # 在源码根目录执行：
 npm ci

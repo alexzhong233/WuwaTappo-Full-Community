@@ -19,7 +19,7 @@ macos/
 ├─ src-tauri/            Rust 后端与 Tauri 配置（tauri.conf.json、tauri.global.conf.json）
 ├─ scripts/              Mac 专属构建脚本：前端准备、注入调用、图标、签名与 DMG 打包（通用上游/NSIS 提取在 ../scripts/）
 ├─ tests/                Mac 适配、注入、打包与平台集成测试
-└─ rust-toolchain.toml   Rust 版本固定（1.97.1，CI 与本地共用）
+└─ rust-toolchain.toml   Rust 工具链配置（stable，CI 与本地共用）
 ```
 
 `build/`、`frontend/`、`frontend-global/`、`src-tauri/target/`、`src-tauri/icons*/`、`.work/` 都是本目录下的产物或缓存，已在仓库根的 `.gitignore` 里。
