@@ -342,6 +342,74 @@ fn safe_area(app: &AppHandle) -> Result<Value, String> {
     )
 }
 
+fn dock_activation_policy(visible: bool) -> tauri::ActivationPolicy {
+    if visible {
+        tauri::ActivationPolicy::Regular
+    } else {
+        tauri::ActivationPolicy::Accessory
+    }
+}
+
+fn restore_visible_windows(app: &AppHandle, labels: &[(&'static str, bool)]) {
+    for &(win_label, was_focused) in labels {
+        let Some(window) = app.get_webview_window(win_label) else {
+            continue;
+        };
+        let _ = window.show();
+        if was_focused && win_label != "main" {
+            let _ = window.set_focus();
+        }
+    }
+}
+
+fn apply_dock_visibility(app: &AppHandle, visible: bool) -> Result<(), String> {
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+
+    const MANAGED_WINDOWS: [&str; 7] = [
+        "main",
+        "panel",
+        "login",
+        "about",
+        "oss-notice",
+        "update",
+        "bootstrap",
+    ];
+    let visible_windows: Vec<(&'static str, bool)> = MANAGED_WINDOWS
+        .into_iter()
+        .filter_map(|win_label| {
+            let window = app.get_webview_window(win_label)?;
+            if !window.is_visible().unwrap_or(false) {
+                return None;
+            }
+            Some((win_label, window.is_focused().unwrap_or(false)))
+        })
+        .collect();
+
+    app.set_activation_policy(dock_activation_policy(visible))
+        .map_err(err)?;
+
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        let ns_app = NSApplication::sharedApplication(mtm);
+        let ns_policy = if visible {
+            NSApplicationActivationPolicy::Regular
+        } else {
+            NSApplicationActivationPolicy::Accessory
+        };
+        ns_app.setActivationPolicy(ns_policy);
+        if visible {
+            #[allow(deprecated)]
+            ns_app.activateIgnoringOtherApps(true);
+        } else {
+            restore_visible_windows(app, &visible_windows);
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                restore_visible_windows(&handle, &visible_windows);
+            });
+        }
+    }
+    Ok(())
+}
+
 // Other applications' window content is never inspected. macOS supplies the
 // current Space's fullscreen presentation state through the application's menu.
 fn foreground_fullscreen(_app: &AppHandle) -> Result<bool, String> {
@@ -678,17 +746,13 @@ pub fn dispatch(
             };
             main_window(app)?.set_cursor_icon(cursor).map_err(err)?;
         }
-        "ensure_main_taskbar_icon" => {
-            app.set_dock_visibility(true).map_err(err)?;
-            main_window(app)?.set_skip_taskbar(false).map_err(err)?;
-        }
+        "ensure_main_taskbar_icon" => apply_dock_visibility(app, true)?,
         "set_main_skip_taskbar" => {
             let skip = args
                 .get("skip")
                 .and_then(Value::as_bool)
                 .ok_or("Missing skip state")?;
-            app.set_dock_visibility(!skip).map_err(err)?;
-            main_window(app)?.set_skip_taskbar(skip).map_err(err)?;
+            apply_dock_visibility(app, !skip)?;
         }
         "show_toast_overlay" => {
             state.toast_generation.fetch_add(1, Ordering::AcqRel);
@@ -895,4 +959,28 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dock_activation_policy;
+
+    #[test]
+    fn dock_visibility_maps_to_expected_activation_policy() {
+        assert!(matches!(
+            dock_activation_policy(true),
+            tauri::ActivationPolicy::Regular
+        ));
+        assert!(matches!(
+            dock_activation_policy(false),
+            tauri::ActivationPolicy::Accessory
+        ));
+    }
+
+    #[test]
+    fn bundle_plist_defaults_to_lsui_element_agent() {
+        let plist = include_str!("../Info.plist");
+        assert!(plist.contains("<key>LSUIElement</key>"));
+        assert!(plist.contains("<true/>"));
+    }
 }
