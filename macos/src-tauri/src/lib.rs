@@ -317,8 +317,9 @@ pub fn run() {
                 app.path().app_config_dir()?.join("shortcuts.json"),
             )?);
             menu::setup(&handle)?;
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             app.manage(system::start_network_monitor(handle.clone())?);
-            tauri::WebviewWindowBuilder::new(
+            let bootstrap = tauri::WebviewWindowBuilder::new(
                 app,
                 "bootstrap",
                 tauri::WebviewUrl::App("bootstrap.html".into()),
@@ -328,6 +329,7 @@ pub fn run() {
             .resizable(false)
             .center()
             .build()?;
+            let _ = bootstrap.set_focus();
             let about = handle.clone();
             app.listen("mac-open-about", move |_| {
                 let app = about.clone();
