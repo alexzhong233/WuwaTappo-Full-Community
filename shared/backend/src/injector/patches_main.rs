@@ -47,6 +47,49 @@ pub(crate) fn patch_emotion_menu_raf(
     rec.replace(main, whole, &replacement)
 }
 
+pub(crate) fn patch_mouse_move_throttle(
+    rec: &mut PatchRecorder,
+    main: &str,
+) -> Result<String, String> {
+    let pattern = r#"(?s)(?P<lc>[A-Za-z0-9_$]+)\s*=\s*await\s+(?P<listen>[A-Za-z0-9_$]+)\(\s*["']mouse-move["']\s*,\s*(?P<ev>[A-Za-z0-9_$]+)\s*=>\s*\{\s*if\s*\(\s*!\s*(?P<disable_ptr>[A-Za-z0-9_$]+)\.value\s*\)\s*\{\s*(?P<move_body>if\s*\(\s*(?P<mx>[A-Za-z0-9_$]+)\.value\s*=\s*Math\.round\(\s*(?P<ev2>[A-Za-z0-9_$]+)\.payload\.x\s*\)\s*,\s*(?P<my>[A-Za-z0-9_$]+)\.value\s*=\s*Math\.round\(\s*(?P<ev3>[A-Za-z0-9_$]+)\.payload\.y\s*\)\s*,\s*(?P<ev4>[A-Za-z0-9_$]+)\.payload\.memberId\s*&&\s*[A-Za-z0-9_$]+\?\.recordNativeRoutedMemberEvent\(\s*["']move["']\s*,\s*(?P<ev5>[A-Za-z0-9_$]+)\.payload\.memberId\s*\)\s*,\s*(?P<kt>[A-Za-z0-9_$]+)\s*&&\s*(?P<room_drag>[A-Za-z0-9_$]+)\.value\s*!==\s*null\s*\)\s*\{[^{}]*\}\s*if\s*\([^{}]*,\s*(?P<kt2>[A-Za-z0-9_$]+)\s*&&\s*(?P<dock_drag>[A-Za-z0-9_$]+)\.value\s*\)\s*\{[^{}]*\(\s*\(\s*\)\s*=>\s*\{[^{}]*\}\s*\)\s*;?\s*\}\s*)\}\s*\}\s*\)\s*,\s*(?P<cc>[A-Za-z0-9_$]+)\s*=\s*await\s+(?P<listen2>[A-Za-z0-9_$]+)\(\s*["']mouse-leave["']\s*,\s*\(\s*\)\s*=>\s*\{\s*(?P<leave_body>[A-Za-z0-9_$]+\(\s*\)\s*,\s*(?P<room_drag2>[A-Za-z0-9_$]+)\.value\s*===\s*null\s*&&\s*[A-Za-z0-9_$]+\(\s*\)\s*,\s*(?P<dock_drag2>[A-Za-z0-9_$]+)\.value\s*\|\|\s*\(\s*(?P<hover_ref>[A-Za-z0-9_$]+)\.value\s*=\s*!1\s*\)\s*;?)\s*\}\s*\)"#;
+    let re = Regex::new(pattern).map_err(|error| error.to_string())?;
+    let matches: Vec<Captures<'_>> = re.captures_iter(main).collect();
+    if matches.len() != 1 {
+        return Err(format!(
+            "mouse-move 监听锚点数量异常：{}（期望 1）",
+            matches.len()
+        ));
+    }
+    let caps = &matches[0];
+    let ev = capture(caps, "ev");
+    let same = ev == capture(caps, "ev2")
+        && ev == capture(caps, "ev3")
+        && ev == capture(caps, "ev4")
+        && ev == capture(caps, "ev5")
+        && capture(caps, "listen") == capture(caps, "listen2")
+        && capture(caps, "kt") == capture(caps, "kt2")
+        && capture(caps, "room_drag") == capture(caps, "room_drag2")
+        && capture(caps, "dock_drag") == capture(caps, "dock_drag2");
+    if !same {
+        return Err("mouse-move 监听变量绑定不一致".into());
+    }
+    let whole = caps.get(0).map(|m| m.as_str()).unwrap_or_default();
+    let replacement = "await (async () => {\n let __wuwaMmLast = 0, __wuwaMmTimer = 0, __wuwaMmPending = null;\n const __wuwaMmRun = __EV__ => { __wuwaMmLast = performance.now(); __MOVE_BODY__ };\n __LC__ = await __LISTEN__(\"mouse-move\", __EV__ => {\n  if (__DISABLE__.value) return;\n  __MX__.value = Math.round(__EV__.payload.x);\n  __MY__.value = Math.round(__EV__.payload.y);\n  const __mode = __lg.perf?.value?.mouseMoveMode || \"balanced\";\n  const __active = __ROOM_DRAG__.value !== null || __DOCK_DRAG__.value || Boolean(__EV__.payload.memberId) || __HOVER__.value;\n  const __minMs = __mode === \"smooth\" ? 16 : (__mode === \"powerSave\" && !__active ? 120 : 33);\n  const __elapsed = performance.now() - __wuwaMmLast;\n  if (__elapsed >= __minMs) {\n   if (__wuwaMmTimer) { clearTimeout(__wuwaMmTimer); __wuwaMmTimer = 0; __wuwaMmPending = null; }\n   __wuwaMmRun(__EV__);\n  } else {\n   __wuwaMmPending = __EV__;\n   if (!__wuwaMmTimer) {\n    __wuwaMmTimer = setTimeout(() => {\n     __wuwaMmTimer = 0;\n     const __next = __wuwaMmPending;\n     __wuwaMmPending = null;\n     if (__next && !__DISABLE__.value) __wuwaMmRun(__next);\n    }, Math.max(1, Math.ceil(__minMs - __elapsed)));\n   }\n  }\n });\n __CC__ = await __LISTEN__(\"mouse-leave\", () => {\n  if (__wuwaMmTimer) { clearTimeout(__wuwaMmTimer); __wuwaMmTimer = 0; __wuwaMmPending = null; }\n  __LEAVE_BODY__\n });\n})()"
+        .replace("__LC__", capture(caps, "lc"))
+        .replace("__CC__", capture(caps, "cc"))
+        .replace("__LISTEN__", capture(caps, "listen"))
+        .replace("__EV__", ev)
+        .replace("__DISABLE__", capture(caps, "disable_ptr"))
+        .replace("__MX__", capture(caps, "mx"))
+        .replace("__MY__", capture(caps, "my"))
+        .replace("__ROOM_DRAG__", capture(caps, "room_drag"))
+        .replace("__DOCK_DRAG__", capture(caps, "dock_drag"))
+        .replace("__HOVER__", capture(caps, "hover_ref"))
+        .replace("__MOVE_BODY__", capture(caps, "move_body"))
+        .replace("__LEAVE_BODY__", capture(caps, "leave_body"));
+    rec.replace(main, whole, &replacement)
+}
+
 /// 联机大厅的成员显示/位置布局全部落本机：可见性、恢复落点、跨窗口 arrange/reset 与拖拽保存。
 pub(crate) fn patch_room_layout_hooks(
     rec: &mut PatchRecorder,

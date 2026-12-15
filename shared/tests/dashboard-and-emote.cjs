@@ -431,6 +431,15 @@ async function testDashboard(platform) {
   assert.deepEqual({ ...perfCalls.at(-1) }, { fpsCap: 30 }, '30 FPS preset calls setPerf with fpsCap 30');
   assert.ok(fps30.className.includes('wt-primary'), '30 FPS preset becomes primary after selection');
   assert.equal(atlas.perf.value.fpsCap, 30, 'atlas.perf reflects the selected FPS cap');
+  const mousePowerSave = perfCard.findAll(n => n.tagName === 'BUTTON' && n._text === '省电（仅悬停/拖动）')[0];
+  const mouseBalanced = perfCard.findAll(n => n.tagName === 'BUTTON' && n._text === '均衡（30 Hz）')[0];
+  const mouseSmooth = perfCard.findAll(n => n.tagName === 'BUTTON' && n._text === '流畅（60 Hz）')[0];
+  assert.ok(mousePowerSave && mouseBalanced && mouseSmooth, 'three mouse tracking presets exist');
+  assert.ok(mouseBalanced.className.includes('wt-primary'), 'balanced mouse mode is active by default');
+  await mousePowerSave.onclick();
+  assert.deepEqual({ ...perfCalls.at(-1) }, { mouseMoveMode: 'powerSave' }, 'powerSave preset calls setPerf with mouseMoveMode powerSave');
+  assert.ok(mousePowerSave.className.includes('wt-primary'), 'powerSave preset becomes primary after selection');
+  assert.equal(atlas.perf.value.mouseMoveMode, 'powerSave', 'atlas.perf reflects selected mouseMoveMode');
   const perfBox = label => perfCard.findAll(n => n.tagName === 'INPUT' && n.getAttribute('data-perf-setting') === 'true' && n.getAttribute('aria-label') === label)[0];
   const idlePauseBox = perfBox('空闲停帧');
   const hidePetBox = perfBox('停止渲染桌面主角');

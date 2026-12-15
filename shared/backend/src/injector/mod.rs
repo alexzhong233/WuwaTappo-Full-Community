@@ -630,6 +630,7 @@ function __localRefresh(){{
     let accessory_alias = require_import(&mi, "getUserAccessoryOffset")?;
     main = patch_accessory_transform(&mut rec, &main, accessory_alias)?;
     main = patch_emotion_menu_raf(&mut rec, &main, watch_sym)?;
+    main = patch_mouse_move_throttle(&mut rec, &main)?;
     let on_unmounted_m = require_import(&mi, "onUnmounted")?;
     main = patch_room_layout_hooks(&mut rec, &main, on_unmounted_m)?;
     main = patch_main_hit_region(&mut rec, &main)?;

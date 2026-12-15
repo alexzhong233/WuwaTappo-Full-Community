@@ -259,6 +259,7 @@ fn handle(invoke: Invoke) -> bool {
         input::get_input_access_diagnostics,
         input::request_input_access,
         input::resume_input_monitor,
+        input::set_mouse_move_mode,
         session::session_snapshot,
         session::session_apply,
         socket::native_ws_connect,

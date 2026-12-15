@@ -702,6 +702,8 @@ function createLocalAtlasController(d) {
   }
   // ---- 低开销渲染 ----
   const PERF_KEY = 'wuwatappo-perf-v1';
+  const MOUSE_MOVE_MODES = ['powerSave', 'balanced', 'smooth'];
+  const normalizeMouseMoveMode = value => MOUSE_MOVE_MODES.includes(value) ? value : 'balanced';
   const readPerf = () => {
     try {
       const raw = JSON.parse(d.storage.getItem(PERF_KEY) || '{}');
@@ -709,16 +711,23 @@ function createLocalAtlasController(d) {
       const cap = Number(row.fpsCap);
       return {
         fpsCap: [0, 30, 60].includes(cap) ? cap : 60,
+        mouseMoveMode: normalizeMouseMoveMode(row.mouseMoveMode),
         idlePause: row.idlePause !== false,
         hideMainPet: row.hideMainPet === true,
         reduceMotion: row.reduceMotion === true,
       };
-    } catch { return {fpsCap: 60, idlePause: true, hideMainPet: false, reduceMotion: false}; }
+    } catch { return {fpsCap: 60, mouseMoveMode: 'balanced', idlePause: true, hideMainPet: false, reduceMotion: false}; }
   };
   const perf = d.ref(readPerf());
   const PERF_CSS = 'html[data-wuwa-hide-pet] .cat-stack>img,html[data-wuwa-hide-pet] .local-emotion-bubble-layer{display:none!important}'
     + 'html[data-wuwa-reduce-motion] .local-emotion-bubble,html[data-wuwa-reduce-motion] .cat-mainbox,html[data-wuwa-reduce-motion] .room-cat-shell{animation-duration:0.01ms!important;transition-duration:0.01ms!important}';
+  function syncNativePerf() {
+    const invoke = d.window?.__TAURI_INTERNALS__?.invoke;
+    if (typeof invoke !== 'function') return;
+    Promise.resolve(invoke('set_mouse_move_mode', {mode: normalizeMouseMoveMode(perf.value?.mouseMoveMode)})).catch(() => {});
+  }
   function applyPerfStyle() {
+    syncNativePerf();
     const doc = d.window?.document, root = doc?.documentElement;
     let style = doc?.getElementById?.('wuwa-perf-style');
     if (!style) {
@@ -739,8 +748,10 @@ function createLocalAtlasController(d) {
     const current = perf.value || {};
     const pick = (key, fallback) => Object.hasOwn(patch || {}, key) ? Boolean(patch[key]) : Boolean(current[key] ?? fallback);
     const cap = Object.hasOwn(patch || {}, 'fpsCap') ? Number(patch.fpsCap) : Number(current.fpsCap);
+    const mode = Object.hasOwn(patch || {}, 'mouseMoveMode') ? patch.mouseMoveMode : current.mouseMoveMode;
     const next = {
       fpsCap: [0, 30, 60].includes(cap) ? cap : 60,
+      mouseMoveMode: normalizeMouseMoveMode(mode),
       idlePause: pick('idlePause', true),
       hideMainPet: pick('hideMainPet', false),
       reduceMotion: pick('reduceMotion', false),

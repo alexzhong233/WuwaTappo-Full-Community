@@ -916,6 +916,11 @@ function createAssistantDashboard(d){
       for(const [fpsCap,label] of [[30,'30 FPS（省电）'],[60,'60 FPS（均衡）'],[0,'跟随屏幕']]){
         perfButtons[fpsCap]=button(label,perfFpsRow,()=>{try{d.atlas.setPerf?.({fpsCap});paintPerf();}catch(e){notice.textContent=e.message;}});
       }
+      el('p','鼠标追踪频率：降低全局移动上报可显著减少后台内存与功耗（不影响打字与点击）',perfCard,'wt-muted');
+      const perfMouseButtons={},perfMouseRow=el('div',undefined,perfCard,'wt-controls');
+      for(const [mouseMoveMode,label] of [['powerSave','省电（仅悬停/拖动）'],['balanced','均衡（30 Hz）'],['smooth','流畅（60 Hz）']]){
+        perfMouseButtons[mouseMoveMode]=button(label,perfMouseRow,()=>{try{d.atlas.setPerf?.({mouseMoveMode});paintPerf();}catch(e){notice.textContent=e.message;}});
+      }
       const perfFields={};
       for(const [name,title,detail] of [['idlePause','空闲停帧','动作静止且菜单收起时暂停桌面动画循环，显著降低闲置功耗'],['reduceMotion','精简动画效果','跳过气泡/窗口过渡动画，减少高频重绘'],['hideMainPet','停止渲染桌面主角','隐藏主桌宠图层但保留后台点击与助手统计，大幅节省内存']]){
         const row=el('label',undefined,perfCard,'wt-setting'),text=el('div',undefined,row);el('h3',title,text);el('p',detail,text,'wt-muted');
@@ -927,6 +932,8 @@ function createAssistantDashboard(d){
         const perf=d.atlas.perf?.value||{};
         const cap=[0,30,60].includes(Number(perf.fpsCap))?Number(perf.fpsCap):60;
         for(const [fps,btn] of Object.entries(perfButtons))btn.className=Number(fps)===cap?'wt-primary':'';
+        const mouseMode=['powerSave','balanced','smooth'].includes(perf.mouseMoveMode)?perf.mouseMoveMode:'balanced';
+        for(const [mode,btn] of Object.entries(perfMouseButtons))btn.className=mode===mouseMode?'wt-primary':'';
         for(const [name,input] of Object.entries(perfFields)){if(doc.activeElement===input)continue;input.checked=perf[name]===undefined?(name==='idlePause'):!!perf[name];}
       }
       paintPerf();

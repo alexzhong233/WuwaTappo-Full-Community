@@ -838,11 +838,34 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
             let Ok(geometry) = state.main_geometry.read() else {
                 return false;
             };
-            let (x, y) = (x / geometry.scale, y / geometry.scale);
+            let (x, y) = (x / geometry.scale.max(1.0), y / geometry.scale.max(1.0));
             state
                 .auxiliary
                 .read()
                 .is_ok_and(|regions| regions.values().any(|region| region.contains(x, y)))
+        })?;
+    let app_for_main = app.clone();
+    app.state::<crate::input::InputMonitor>()
+        .set_main_hit_test(move |x, y| {
+            let state = app_for_main.state::<WindowState>();
+            let Ok(geometry) = state.main_geometry.read() else {
+                return true;
+            };
+            let Ok(hit) = state.hit.read() else {
+                return true;
+            };
+            if hit.swallow || (hit.regions.is_empty() && hit.input_regions.is_empty()) {
+                return true;
+            }
+            let scale = geometry.scale.max(1.0);
+            let (lx, ly) = (x / scale - geometry.left, y / scale - geometry.top);
+            const MARGIN: f64 = 24.0;
+            hit.regions.iter().chain(hit.input_regions.iter()).any(|r| {
+                lx >= r.left - MARGIN
+                    && lx < r.left + r.width + MARGIN
+                    && ly >= r.top - MARGIN
+                    && ly < r.top + r.height + MARGIN
+            })
         })?;
     let app_for_permission = app.clone();
     app.listen("mac-request-input-access", move |_| {

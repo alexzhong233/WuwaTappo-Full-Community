@@ -2,6 +2,7 @@ import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { getRegionProfile } from './regions.mjs';
+import { prepareAsciiFontSubsets } from './font-subset.mjs';
 import { integrateFullAtlas } from './fullatlas-frontend.mjs';
 import { patchSessionBarriers, patchLoginReady, patchDomesticSdkUrls, patchMacUpdateFeedback, patchMacUpdater, patchMacAbout, patchDomesticLoginReload, patchGlobalAuthListener, patchMacLayoutBarriers, patchMacShortcutLabels } from './patch-frontend.mjs';
 
@@ -38,6 +39,7 @@ if (profile.region === 'CN') patchOne('domestic SDK loader', (name, content) => 
 await rm(output, { recursive: true, force: true });
 await mkdir(output, { recursive: true });
 await cp(source, output, { recursive: true });
+await prepareAsciiFontSubsets(path.join(output, 'assets'));
 await writeFile(path.join(output, 'index.html'), profile.region === 'CN' ? index.replace('<html lang="en">', '<html lang="zh-CN">') : index);
 const bootstrap = await readFile(path.join(root, 'scripts/bootstrap.html'), 'utf8');
 await writeFile(path.join(output, 'bootstrap.html'), bootstrap

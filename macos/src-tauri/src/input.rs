@@ -3,10 +3,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::c_void,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         mpsc, Arc, Mutex,
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_opener::OpenerExt;
@@ -221,6 +222,102 @@ struct MouseButton {
     member_id: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MouseMoveMode {
+    PowerSave = 0,
+    Balanced = 1,
+    Smooth = 2,
+}
+
+impl MouseMoveMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PowerSave => "powerSave",
+            Self::Balanced => "balanced",
+            Self::Smooth => "smooth",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "powerSave" => Some(Self::PowerSave),
+            "balanced" => Some(Self::Balanced),
+            "smooth" => Some(Self::Smooth),
+            _ => None,
+        }
+    }
+
+    fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::PowerSave,
+            2 => Self::Smooth,
+            _ => Self::Balanced,
+        }
+    }
+
+    fn interval(self) -> Duration {
+        match self {
+            Self::PowerSave | Self::Balanced => Duration::from_millis(33),
+            Self::Smooth => Duration::from_millis(16),
+        }
+    }
+}
+
+#[derive(Default)]
+struct MoveThrottle {
+    last_emit: Option<Instant>,
+    was_near_or_dragging: bool,
+}
+
+impl MoveThrottle {
+    fn should_emit(
+        &mut self,
+        mode: MouseMoveMode,
+        now: Instant,
+        active_drag: bool,
+        near_main: bool,
+    ) -> bool {
+        if mode == MouseMoveMode::PowerSave {
+            if active_drag || near_main {
+                let entering = !self.was_near_or_dragging;
+                self.was_near_or_dragging = true;
+                if entering
+                    || self
+                        .last_emit
+                        .is_none_or(|prev| now.duration_since(prev) >= mode.interval())
+                {
+                    self.last_emit = Some(now);
+                    return true;
+                }
+                return false;
+            }
+            if self.was_near_or_dragging {
+                self.was_near_or_dragging = false;
+                self.last_emit = Some(now);
+                return true;
+            }
+            return false;
+        }
+
+        self.was_near_or_dragging = active_drag || near_main;
+        if self
+            .last_emit
+            .is_none_or(|prev| now.duration_since(prev) >= mode.interval())
+        {
+            self.last_emit = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn record_button_emit(&mut self, now: Instant, active_drag: bool, near_main: bool) {
+        self.last_emit = Some(now);
+        self.was_near_or_dragging = active_drag || near_main;
+    }
+}
+
 type MemberResolver = Arc<dyn Fn(f64, f64) -> Option<u64> + Send + Sync>;
 type AuxiliaryHitTest = Arc<dyn Fn(f64, f64) -> bool + Send + Sync>;
 
@@ -228,15 +325,37 @@ struct MonitorState {
     running: AtomicBool,
     stop: AtomicBool,
     scale: AtomicU64,
+    mouse_move_mode: AtomicU8,
     window_listener_installed: AtomicBool,
     run_loop: Mutex<usize>,
     event_tap: Mutex<usize>,
     error: Mutex<Option<String>>,
     member_resolver: Mutex<Option<MemberResolver>>,
     auxiliary_hit_test: Mutex<Option<AuxiliaryHitTest>>,
+    main_hit_test: Mutex<Option<AuxiliaryHitTest>>,
 }
 
 impl MonitorState {
+    fn new() -> Self {
+        Self {
+            running: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            scale: AtomicU64::new(1.0f64.to_bits()),
+            mouse_move_mode: AtomicU8::new(MouseMoveMode::Balanced as u8),
+            window_listener_installed: AtomicBool::new(false),
+            run_loop: Mutex::new(0),
+            event_tap: Mutex::new(0),
+            error: Mutex::new(None),
+            member_resolver: Mutex::new(None),
+            auxiliary_hit_test: Mutex::new(None),
+            main_hit_test: Mutex::new(None),
+        }
+    }
+
+    fn mouse_move_mode(&self) -> MouseMoveMode {
+        MouseMoveMode::from_u8(self.mouse_move_mode.load(Ordering::Acquire))
+    }
+
     fn error(&self, message: String) {
         if let Ok(mut error) = self.error.lock() {
             *error = Some(message);
@@ -288,17 +407,7 @@ impl Default for InputMonitor {
 impl InputMonitor {
     pub fn new() -> Self {
         Self {
-            state: Arc::new(MonitorState {
-                running: AtomicBool::new(false),
-                stop: AtomicBool::new(false),
-                scale: AtomicU64::new(1.0f64.to_bits()),
-                window_listener_installed: AtomicBool::new(false),
-                run_loop: Mutex::new(0),
-                event_tap: Mutex::new(0),
-                error: Mutex::new(None),
-                member_resolver: Mutex::new(None),
-                auxiliary_hit_test: Mutex::new(None),
-            }),
+            state: Arc::new(MonitorState::new()),
             worker: Mutex::new(None),
         }
     }
@@ -325,6 +434,29 @@ impl InputMonitor {
             .lock()
             .map_err(|_| "input_auxiliary_hit_test_lock_poisoned")? = Some(Arc::new(hit_test));
         Ok(())
+    }
+
+    pub fn set_main_hit_test<F>(&self, hit_test: F) -> Result<(), String>
+    where
+        F: Fn(f64, f64) -> bool + Send + Sync + 'static,
+    {
+        *self
+            .state
+            .main_hit_test
+            .lock()
+            .map_err(|_| "input_main_hit_test_lock_poisoned")? = Some(Arc::new(hit_test));
+        Ok(())
+    }
+
+    pub fn set_mouse_move_mode(&self, mode: MouseMoveMode) {
+        self.state
+            .mouse_move_mode
+            .store(mode as u8, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub fn mouse_move_mode(&self) -> MouseMoveMode {
+        self.state.mouse_move_mode()
     }
 
     pub fn status(&self) -> InputStatus {
@@ -450,6 +582,17 @@ pub fn resume_input_monitor(app: AppHandle) -> Result<InputStatus, String> {
     // Recheck existing permission only; this path never prompts for access. Restoring the
     // Settings row while access is granted is silent, so it stays safe to reach from here.
     start(app)
+}
+
+#[tauri::command]
+pub fn set_mouse_move_mode(
+    mode: String,
+    monitor: tauri::State<'_, InputMonitor>,
+) -> Result<String, String> {
+    let parsed =
+        MouseMoveMode::from_str(&mode).ok_or_else(|| "unsupported_mouse_move_mode".to_string())?;
+    monitor.set_mouse_move_mode(parsed);
+    Ok(parsed.as_str().to_string())
 }
 
 #[tauri::command]
@@ -898,6 +1041,7 @@ fn dispatch_events(
     receiver: mpsc::Receiver<NativeInput>,
 ) {
     let mut routing = MouseRouting::default();
+    let mut throttle = MoveThrottle::default();
     for event in receiver {
         let event = match route_event(event, &mut routing, &state) {
             Ok(Some(event)) => event,
@@ -909,14 +1053,42 @@ fn dispatch_events(
             }
         };
         let result = match event {
-            RoutedInput::Key { key, pressed } => {
-                app.emit(if pressed { "key-press" } else { "key-release" }, key)
+            RoutedInput::Key { key, pressed } => app.emit_to(
+                "main",
+                if pressed { "key-press" } else { "key-release" },
+                key,
+            ),
+            RoutedInput::Move(position) => {
+                let mode = state.mouse_move_mode();
+                let active_drag = !routing.pressed.is_empty();
+                let near_main = if mode == MouseMoveMode::PowerSave && !active_drag {
+                    match near_main_pet(
+                        Point {
+                            x: position.x,
+                            y: position.y,
+                        },
+                        &state,
+                    ) {
+                        Ok(near) => near,
+                        Err(error) => {
+                            state.error(format!("input_event_route_failed: {error}"));
+                            state.wake_and_stop();
+                            break;
+                        }
+                    }
+                } else {
+                    true
+                };
+                if !throttle.should_emit(mode, Instant::now(), active_drag, near_main) {
+                    continue;
+                }
+                app.emit_to("main", "mouse-move", position)
             }
-            RoutedInput::Move(position) => app.emit("mouse-move", position),
             RoutedInput::Button { position, button } => {
+                throttle.record_button_emit(Instant::now(), !routing.pressed.is_empty(), true);
                 // Keep global cursor state current before the main-owned button event.
-                app.emit("mouse-move", position)
-                    .and_then(|_| app.emit("mouse-button", button))
+                app.emit_to("main", "mouse-move", position)
+                    .and_then(|_| app.emit_to("main", "mouse-button", button))
             }
         };
         if let Err(error) = result {
@@ -940,6 +1112,15 @@ fn over_auxiliary_window(point: Point, state: &MonitorState) -> Result<bool, Str
         .map_err(|_| "input_auxiliary_hit_test_lock_poisoned")?
         .clone();
     Ok(hit_test.is_some_and(|hit_test| hit_test(point.x, point.y)))
+}
+
+fn near_main_pet(point: Point, state: &MonitorState) -> Result<bool, String> {
+    let hit_test = state
+        .main_hit_test
+        .lock()
+        .map_err(|_| "input_main_hit_test_lock_poisoned")?
+        .clone();
+    Ok(hit_test.is_none_or(|hit_test| hit_test(point.x, point.y)))
 }
 
 fn resolve_mouse_position(point: Point, state: &MonitorState) -> Result<MousePosition, String> {
@@ -1175,17 +1356,7 @@ mod tests {
     }
 
     fn test_context() -> (TapContext, mpsc::Receiver<NativeInput>) {
-        let state = Arc::new(MonitorState {
-            running: AtomicBool::new(false),
-            stop: AtomicBool::new(false),
-            scale: AtomicU64::new(1.0f64.to_bits()),
-            window_listener_installed: AtomicBool::new(false),
-            run_loop: Mutex::new(0),
-            event_tap: Mutex::new(0),
-            error: Mutex::new(None),
-            member_resolver: Mutex::new(None),
-            auxiliary_hit_test: Mutex::new(None),
-        });
+        let state = Arc::new(MonitorState::new());
         let (sender, receiver) = mpsc::channel();
         (
             TapContext {
@@ -1600,17 +1771,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut ctx = TapContext {
             sender: tx,
-            state: Arc::new(MonitorState {
-                running: AtomicBool::new(false),
-                stop: AtomicBool::new(false),
-                scale: AtomicU64::new(1.0_f64.to_bits()),
-                window_listener_installed: AtomicBool::new(false),
-                run_loop: Mutex::new(0),
-                event_tap: Mutex::new(0),
-                error: Mutex::new(None),
-                member_resolver: Mutex::new(None),
-                auxiliary_hit_test: Mutex::new(None),
-            }),
+            state: Arc::new(MonitorState::new()),
             tap: std::ptr::null_mut(),
             pressed: BTreeSet::from([58, 18]),
         };
@@ -1633,5 +1794,61 @@ mod tests {
             error: Some("input_monitoring_permission_required".into()),
         };
         assert_eq!(serde_json::to_value(status).unwrap()["granted"], false);
+    }
+
+    #[test]
+    fn mouse_move_mode_round_trips_and_stores_on_monitor() {
+        assert_eq!(MouseMoveMode::from_str("powerSave"), Some(MouseMoveMode::PowerSave));
+        assert_eq!(MouseMoveMode::from_str("balanced"), Some(MouseMoveMode::Balanced));
+        assert_eq!(MouseMoveMode::from_str("smooth"), Some(MouseMoveMode::Smooth));
+        assert_eq!(MouseMoveMode::from_str("ultra"), None);
+
+        let monitor = InputMonitor::new();
+        assert_eq!(monitor.mouse_move_mode(), MouseMoveMode::Balanced);
+        monitor.set_mouse_move_mode(MouseMoveMode::PowerSave);
+        assert_eq!(monitor.mouse_move_mode(), MouseMoveMode::PowerSave);
+        monitor.set_mouse_move_mode(MouseMoveMode::Smooth);
+        assert_eq!(monitor.mouse_move_mode(), MouseMoveMode::Smooth);
+    }
+
+    #[test]
+    fn move_throttle_throttles_balanced_and_smooth_intervals() {
+        let t0 = Instant::now();
+        let mut throttle = MoveThrottle::default();
+        assert!(throttle.should_emit(MouseMoveMode::Balanced, t0, false, false));
+        assert!(!throttle.should_emit(MouseMoveMode::Balanced, t0 + Duration::from_millis(10), false, false));
+        assert!(throttle.should_emit(MouseMoveMode::Balanced, t0 + Duration::from_millis(33), false, false));
+
+        let mut smooth = MoveThrottle::default();
+        assert!(smooth.should_emit(MouseMoveMode::Smooth, t0, false, false));
+        assert!(!smooth.should_emit(MouseMoveMode::Smooth, t0 + Duration::from_millis(10), false, false));
+        assert!(smooth.should_emit(MouseMoveMode::Smooth, t0 + Duration::from_millis(16), false, false));
+    }
+
+    #[test]
+    fn power_save_mode_stays_silent_away_from_pet_and_emits_on_enter_drag_and_exit() {
+        let t0 = Instant::now();
+        let mut throttle = MoveThrottle::default();
+
+        // Far away and not dragging: 0 Hz.
+        assert!(!throttle.should_emit(MouseMoveMode::PowerSave, t0, false, false));
+        assert!(!throttle.should_emit(MouseMoveMode::PowerSave, t0 + Duration::from_secs(1), false, false));
+
+        // Entering near pet emits immediately even within throttle window, then throttles at 33ms.
+        let t1 = t0 + Duration::from_secs(1) + Duration::from_millis(5);
+        assert!(throttle.should_emit(MouseMoveMode::PowerSave, t1, false, true));
+        assert!(!throttle.should_emit(MouseMoveMode::PowerSave, t1 + Duration::from_millis(10), false, true));
+        assert!(throttle.should_emit(MouseMoveMode::PowerSave, t1 + Duration::from_millis(33), false, true));
+
+        // Leaving pet emits one clean leave update, then drops back to 0 Hz.
+        let t2 = t1 + Duration::from_millis(40);
+        assert!(throttle.should_emit(MouseMoveMode::PowerSave, t2, false, false));
+        assert!(!throttle.should_emit(MouseMoveMode::PowerSave, t2 + Duration::from_millis(50), false, false));
+
+        // Active drag outside pet region emits immediately and continues at 30 Hz.
+        let t3 = t2 + Duration::from_millis(60);
+        assert!(throttle.should_emit(MouseMoveMode::PowerSave, t3, true, false));
+        assert!(!throttle.should_emit(MouseMoveMode::PowerSave, t3 + Duration::from_millis(10), true, false));
+        assert!(throttle.should_emit(MouseMoveMode::PowerSave, t3 + Duration::from_millis(33), true, false));
     }
 }

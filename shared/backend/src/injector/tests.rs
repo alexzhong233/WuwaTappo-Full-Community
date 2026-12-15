@@ -383,3 +383,37 @@ function sync() {
                 .is_err()
         );
     }
+
+    #[test]
+    fn mouse_move_throttle_patch_wraps_move_and_leave_with_trailing_guard() {
+        let source = r#"
+oa = setInterval(() => { ns() }, 1500), y.value && vv(), fc = await ot("native-input-sync-failed", rh), lc = await ot("mouse-move", e => {
+  if (!Je.value) {
+    if (fe.value = Math.round(e.payload.x), ye.value = Math.round(e.payload.y), e.payload.memberId && nn?.recordNativeRoutedMemberEvent("move", e.payload.memberId), Kt && Bt.value !== null) {
+      const t = an(e.payload.x, e.payload.y);
+      t && Op(t.x, t.y);
+      return
+    }
+    if (ch(e.payload.x, e.payload.y), Xl(e.payload.x, e.payload.y, e.payload.memberId), Pa(e.payload.x, e.payload.y), Kt && br(e.payload.x, e.payload.y), Kt && ao.value) {
+      const t = an(e.payload.x, e.payload.y);
+      t ? Fc(t.x, t.y) : rn(!0).then(() => {
+        const n = an(e.payload.x, e.payload.y);
+        n && Fc(n.x, n.y)
+      })
+    }
+  }
+}), cc = await ot("mouse-leave", () => {
+  Lc(), Bt.value === null && Zn(), ao.value || (D.value = !1)
+}), Bi = await gv(e => { tr.value = e });
+"#;
+        let mut rec = PatchRecorder::default();
+        let out = patch_mouse_move_throttle(&mut rec, source).unwrap();
+        assert!(out.contains("fc = await ot(\"native-input-sync-failed\", rh), await (async () => {"), "{out}");
+        assert!(out.contains("__mode === \"smooth\" ? 16 : (__mode === \"powerSave\" && !__active ? 120 : 33)"), "{out}");
+        assert!(out.contains("lc = await ot(\"mouse-move\", e => {"), "{out}");
+        assert!(out.contains("cc = await ot(\"mouse-leave\", () => {\n  if (__wuwaMmTimer) { clearTimeout(__wuwaMmTimer); __wuwaMmTimer = 0; __wuwaMmPending = null; }"), "{out}");
+        assert!(out.contains("})(), Bi = await gv(e =>"), "{out}");
+
+        let mismatched = source.replace("Bt.value === null && Zn()", "Other.value === null && Zn()");
+        assert!(patch_mouse_move_throttle(&mut rec, &mismatched).is_err());
+    }

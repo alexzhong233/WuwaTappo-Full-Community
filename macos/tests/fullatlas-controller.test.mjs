@@ -826,32 +826,47 @@ test('arrangeRoomMembers lays out non-overlapping cells inside the viewport for 
 
 test('perf toggles data attributes and syncs from storage', async () => {
   const { doc, root } = richDocument();
-  const { instance, storage, emitStorage } = controller({ document: doc });
+  const invoked = [];
+  const { instance, storage, emitStorage } = controller({
+    document: doc,
+    winProps: {
+      __TAURI_INTERNALS__: {
+        invoke: async (command, args) => { invoked.push([command, { mode: args?.mode }]); return args?.mode; },
+      },
+    },
+  });
   await instance.ready;
   assert.equal(root.getAttribute('data-wuwa-hide-pet'), null);
   assert.equal(root.getAttribute('data-wuwa-reduce-motion'), null);
+  assert.deepEqual(invoked, [['set_mouse_move_mode', { mode: 'balanced' }]]);
 
   const perf = instance.setPerf({ fpsCap: 30, idlePause: false, hideMainPet: true, reduceMotion: true });
   assert.equal(perf.fpsCap, 30);
+  assert.equal(perf.mouseMoveMode, 'balanced');
   assert.equal(perf.idlePause, false);
   assert.equal(perf.hideMainPet, true);
   assert.equal(perf.reduceMotion, true);
   assert.equal(root.getAttribute('data-wuwa-hide-pet'), '');
   assert.equal(root.getAttribute('data-wuwa-reduce-motion'), '');
   assert.deepEqual(JSON.parse(storage.get('wuwatappo-perf-v1')),
-    { fpsCap: 30, idlePause: false, hideMainPet: true, reduceMotion: true });
+    { fpsCap: 30, mouseMoveMode: 'balanced', idlePause: false, hideMainPet: true, reduceMotion: true });
 
-  // An unsupported cap falls back to 60 without disturbing the other switches.
-  assert.equal(instance.setPerf({ fpsCap: 45 }).fpsCap, 60);
+  // Unsupported values fall back to balanced / 60 without disturbing the other switches.
+  assert.equal(instance.setPerf({ fpsCap: 45, mouseMoveMode: 'turbo' }).fpsCap, 60);
+  assert.equal(instance.perf.value.mouseMoveMode, 'balanced');
+  assert.equal(instance.setPerf({ mouseMoveMode: 'powerSave' }).mouseMoveMode, 'powerSave');
+  assert.deepEqual(invoked.at(-1), ['set_mouse_move_mode', { mode: 'powerSave' }]);
 
   instance.setPerf({ hideMainPet: false, reduceMotion: false });
   assert.equal(root.getAttribute('data-wuwa-hide-pet'), null);
   assert.equal(root.getAttribute('data-wuwa-reduce-motion'), null);
 
   // External window update arrives through the storage event.
-  storage.set('wuwatappo-perf-v1', JSON.stringify({ fpsCap: 0, idlePause: true, hideMainPet: true, reduceMotion: false }));
+  storage.set('wuwatappo-perf-v1', JSON.stringify({ fpsCap: 0, mouseMoveMode: 'smooth', idlePause: true, hideMainPet: true, reduceMotion: false }));
   emitStorage('wuwatappo-perf-v1');
   assert.equal(instance.perf.value.fpsCap, 0);
+  assert.equal(instance.perf.value.mouseMoveMode, 'smooth');
+  assert.deepEqual(invoked.at(-1), ['set_mouse_move_mode', { mode: 'smooth' }]);
   assert.equal(instance.perf.value.idlePause, true);
   assert.equal(instance.perf.value.hideMainPet, true);
   assert.equal(instance.perf.value.reduceMotion, false);
