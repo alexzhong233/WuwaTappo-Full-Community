@@ -16,9 +16,9 @@ const SUBSET_SCRIPT = fileURLToPath(new URL('./subset-font.swift', import.meta.u
  */
 export function patchCssFontUnicodeRange(css, subsetEntries) {
   if (!css || !subsetEntries || subsetEntries.size === 0) return css;
-  return css.replace(/@font-face\{([^}]*)\}/g, (rule, body) => {
-    if (body.includes('unicode-range:')) return rule;
-    const match = body.match(/src:url\(\.\/([^)]+\.woff2)\)\s*format\("woff2"\)/);
+  return css.replace(/@font-face\s*\{([^}]*)\}/gi, (rule, body) => {
+    if (/unicode-range\s*:/i.test(body)) return rule;
+    const match = body.match(/src\s*:\s*url\(\s*["']?(?:\.\/)?([^"')]+?\.woff2)["']?\s*\)\s*format\(\s*["']?woff2["']?\s*\)/i);
     if (!match) return rule;
     const entry = subsetEntries.get(match[1]);
     if (!entry) return rule;
